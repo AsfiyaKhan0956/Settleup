@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, HelpCircle, Scale } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
-import { formatINR } from '../../utils/currency.ts';
+import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
 import type { AuthUser, MemberNetBalance, SimplifiedTransfer } from '../../types/index.ts';
 
 interface BalancesViewProps {
@@ -83,18 +83,17 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
             {formatINR(summary.totalOwedToMePaise)}
           </p>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">Overall Net Balance</p>
-          <p
-            className={`font-mono-num text-2xl font-bold mt-1 ${
-              summary.netBalancePaise >= 0 ? 'text-[#065F46]' : 'text-[#B91C1C]'
-            }`}
-          >
-            {summary.netBalancePaise > 0
-              ? `+${formatINR(summary.netBalancePaise)}`
-              : formatINR(summary.netBalancePaise)}
-          </p>
-        </div>
+        {(() => {
+          const overallDisplay = formatBalanceDisplay(summary.netBalancePaise);
+          return (
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs text-slate-500">Overall Net Balance</p>
+              <p className={`font-mono-num text-2xl font-bold mt-1 ${overallDisplay.toneClass}`}>
+                {overallDisplay.text}
+              </p>
+            </div>
+          );
+        })()}
       </div>
 
       {/* People I Owe vs People Who Owe Me */}
@@ -115,7 +114,7 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="font-mono-num text-base font-bold text-[#B91C1C]">
-                      {formatINR(t.amountPaise)}
+                      {formatBalanceDisplay(-t.amountPaise).text}
                     </span>
                     <button
                       type="button"
@@ -155,7 +154,7 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="font-mono-num text-base font-bold text-[#065F46]">
-                      +{formatINR(t.amountPaise)}
+                      {formatBalanceDisplay(t.amountPaise).text}
                     </span>
                     <button
                       type="button"
@@ -197,12 +196,22 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
         <div className="space-y-4">
           {groups.map((g) => (
             <div key={g.groupId} className="border border-slate-200 rounded-xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display font-bold text-sm text-slate-900">{g.groupName}</h3>
-                <span className="font-mono-num text-xs text-slate-600">
-                  Paid {formatINR(g.myPaidPaise)} − Owed {formatINR(g.myOwedPaise)}
-                </span>
-              </div>
+              {(() => {
+                const groupNetDisplay = formatBalanceDisplay(g.myNetPaise);
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm text-slate-900">{g.groupName}</h3>
+                    <div className="flex flex-wrap items-center gap-3 font-mono-num text-xs">
+                      <span className="text-slate-600">
+                        Paid {formatINR(g.myPaidPaise)} − Owed {formatINR(g.myOwedPaise)}
+                      </span>
+                      <span className={`font-semibold ${groupNetDisplay.toneClass}`}>
+                        {groupNetDisplay.text}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
               {g.transfers.length > 0 ? (
                 <div className="flex flex-wrap gap-2">
                   {g.transfers.map((t, i) => (

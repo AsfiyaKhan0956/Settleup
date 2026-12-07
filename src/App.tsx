@@ -522,7 +522,7 @@ export default function App() {
       )}
       {route === '/forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
       {route === '/guest-group' && <GuestGroupView token={guestInviteToken} isAuthenticated={Boolean(user)} onJoin={(token) => { savePendingInviteToken(token); setGuestInviteToken(null); loadInvitePreview(token); navigate('/groups'); }} onGuestJoined={(token) => savePendingInviteToken(token)} onAuthNavigation={(authRoute) => { if (guestInviteToken) savePendingInviteToken(guestInviteToken); navigate(authRoute === 'register' ? '/register' : '/login'); }} onBack={() => { setGuestInviteToken(null); const previous = document.referrer; if (previous) { try { const url = new URL(previous); if (url.origin === window.location.origin && url.pathname !== '/guest-group') { window.history.back(); return; } } catch { /* Use the safe in-app fallback below. */ } } navigate(user ? '/groups' : '/'); }} />}
-      {route === '/help' && <HelpCentrePage onNavigate={navigate} />}
+      {route === '/help' && <HelpCentrePage onNavigate={navigate} isAuthenticated={Boolean(user)} />}
       {route === '/privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
       {route === '/terms' && <LegalPage mode="terms" onNavigate={navigate} />}
       {route === '/403' && <ErrorStatusPage code="403" onNavigate={navigate} />}

@@ -11,7 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
-import { formatINR } from '../../utils/currency.ts';
+import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
 import { CategoryDonutChart, MonthlyTrendChart, type CategoryPoint, type MonthlyPoint } from '../charts/FinancialCharts.tsx';
 import type {
   ActivityRecord,
@@ -237,26 +237,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
       {/* 6 Financial KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" id="tour-kpi-strip">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Net Balance</span>
-            <span>Receivable − Payable</span>
-          </div>
-          <p
-            className={`text-2xl font-bold mt-2 ${
-              summary.netBalancePaise >= 0 ? 'text-[#065F46]' : 'text-[#B91C1C]'
-            }`}
-          >
-            <AnimatedRupeeCounter targetPaise={summary.netBalancePaise} />
-          </p>
-          <p className="text-xs text-slate-500 mt-1">
-            {summary.netBalancePaise > 0
-              ? 'Overall you are owed money'
-              : summary.netBalancePaise < 0
-              ? 'Overall you owe friends'
-              : 'All settled across groups'}
-          </p>
-        </div>
+        {(() => {
+          const netDisplay = formatBalanceDisplay(summary.netBalancePaise);
+          return (
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Net Balance</span>
+                <span>To receive − To pay</span>
+              </div>
+              <p className={`text-2xl font-bold mt-2 ${netDisplay.toneClass}`}>
+                {netDisplay.status === 'settled' ? (
+                  'Settled'
+                ) : (
+                  <>
+                    <span>{netDisplay.label} </span>
+                    <AnimatedRupeeCounter targetPaise={netDisplay.amountPaise} />
+                  </>
+                )}
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                {netDisplay.status === 'receive'
+                  ? 'Overall others owe you'
+                  : netDisplay.status === 'pay'
+                  ? 'Overall you owe friends'
+                  : 'All settled across groups'}
+              </p>
+            </div>
+          );
+        })()}
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
@@ -424,24 +432,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </p>
                   </div>
                 </div>
-                <div className="text-right shrink-0">
-                  <p
-                    className={`font-mono-num text-sm font-semibold ${
-                      g.myNetBalancePaise > 0
-                        ? 'text-[#065F46]'
-                        : g.myNetBalancePaise < 0
-                        ? 'text-[#B91C1C]'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    {g.myNetBalancePaise > 0
-                      ? `+${formatINR(g.myNetBalancePaise)}`
-                      : formatINR(g.myNetBalancePaise)}
-                  </p>
-                  <p className="text-[11px] text-slate-500">
-                    {g.myNetBalancePaise > 0 ? 'owed to you' : g.myNetBalancePaise < 0 ? 'you owe' : 'settled'}
-                  </p>
-                </div>
+                {(() => {
+                  const groupBalance = formatBalanceDisplay(g.myNetBalancePaise);
+                  return (
+                    <div className="text-right shrink-0">
+                      <p className={`font-mono-num text-sm font-semibold ${groupBalance.toneClass}`}>
+                        {groupBalance.text}
+                      </p>
+                    </div>
+                  );
+                })()}
               </div>
             ))}
           </div>

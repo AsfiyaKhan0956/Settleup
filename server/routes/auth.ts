@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { db } from '../db.ts';
+import { db, ensureDemoWorkspaceSeeded } from '../db.ts';
 import {
   clearSessionCookie,
   createRateLimiter,
@@ -142,9 +142,21 @@ authRouter.post('/login', authLimiter, (req, res) => {
 });
 
 authRouter.post('/demo', authLimiter, (req, res) => {
-  const demoUser = db
+  if (process.env.DISABLE_DEMO_WORKSPACE === 'true') {
+    res.status(404).json({ error: 'Demo workspace unavailable.' });
+    return;
+  }
+
+  let demoUser = db
     .prepare('SELECT id FROM users WHERE email = ?')
     .get('aarav@settleup.app') as { id: number } | undefined;
+
+  if (!demoUser) {
+    ensureDemoWorkspaceSeeded();
+    demoUser = db
+      .prepare('SELECT id FROM users WHERE email = ?')
+      .get('aarav@settleup.app') as { id: number } | undefined;
+  }
 
   if (!demoUser) {
     res.status(404).json({ error: 'Demo workspace unavailable.' });

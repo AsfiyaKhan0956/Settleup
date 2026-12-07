@@ -1,7 +1,19 @@
-
 import type { CloudflareEnv } from "./db.ts";
 import { dbAll, dbFirst, dbRun } from "./db.ts";
 import { hashToken, readSessionToken } from "./security.ts";
+import { csvDocument, formatCsvDate } from "../server/csv.ts";
+import {
+  computeGoalGuidance,
+  computePeriodComparison,
+  computeSpendingPace,
+  daysInMonth,
+  evaluateBudgetAlert,
+  formatUtcYmd,
+  getMondayUtc,
+  isIsoYmd,
+  resolvePersonalDateRange,
+  resolvePreviousDateRange,
+} from "../server/personalAnalytics.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -34,62 +46,58 @@ async function getUserId(request: Request, env: Env): Promise<number | null> {
 }
 
 function validDate(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const d = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
+  return isIsoYmd(value);
 }
 
 function ymd(d: Date): string {
-  return d.toISOString().slice(0, 10);
+  return formatUtcYmd(d);
 }
 
 function monday(date: string): Date {
-  const d = new Date(`${date}T00:00:00Z`);
-  const day = d.getUTCDay();
-  d.setUTCDate(d.getUTCDate() + (day === 0 ? -6 : 1 - day));
-  return d;
+  return getMondayUtc(date);
 }
 
-function dateRange(params: {
-  period?: string; date?: string; startDate?: string; endDate?: string;
-}) {
-  const today = new Date().toISOString().slice(0, 10);
-  const anchor = params.date && validDate(params.date) ? params.date : today;
-  const period = params.period ?? "monthly";
-
-  if (period === "daily") {
-    return { period: "daily", start: anchor, end: anchor, anchorDate: anchor };
+function todayIstYmd(): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    if (map.year && map.month && map.day) return `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    // fallback below
   }
-
-  if (period === "weekly") {
-    const start = monday(anchor);
-    const end = new Date(start);
-    end.setUTCDate(start.getUTCDate() + 6);
-    return { period: "weekly", start: ymd(start), end: ymd(end), anchorDate: anchor };
-  }
-
-  if (period === "custom" && params.startDate && params.endDate &&
-      validDate(params.startDate) && validDate(params.endDate)) {
-    return {
-      period: "custom",
-      start: params.startDate <= params.endDate ? params.startDate : params.endDate,
-      end: params.startDate <= params.endDate ? params.endDate : params.startDate,
-      anchorDate: params.endDate
-    };
-  }
-
-  const [year, month] = anchor.split("-").map(Number);
-  return {
-    period: "monthly",
-    start: ymd(new Date(Date.UTC(year, month - 1, 1))),
-    end: ymd(new Date(Date.UTC(year, month, 0))),
-    anchorDate: anchor
-  };
+  return new Date().toISOString().slice(0, 10);
 }
 
-function csvCell(value: unknown): string {
-  const s = String(value ?? "");
-  return `"${s.replace(/"/g, '""')}"`;
+function applyFilters<
+  T extends { title: string; notes: string; category: string; type: string; payment_method: string },
+>(
+  rows: T[],
+  filters: { category?: string; type?: string; paymentMethod?: string; search?: string }
+): T[] {
+  const cat = (filters.category ?? "").trim();
+  const type = (filters.type ?? "").trim();
+  const method = (filters.paymentMethod ?? "").trim();
+  const q = (filters.search ?? "").trim().toLowerCase();
+  return rows.filter((tx) => {
+    if (cat && tx.category !== cat) return false;
+    if ((type === "income" || type === "expense") && tx.type !== type) return false;
+    if (method && (tx.payment_method || "") !== method) return false;
+    if (
+      q &&
+      !tx.title.toLowerCase().includes(q) &&
+      !(tx.notes || "").toLowerCase().includes(q) &&
+      !tx.category.toLowerCase().includes(q) &&
+      !(tx.payment_method || "").toLowerCase().includes(q)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export async function handlePersonal(
@@ -107,14 +115,19 @@ export async function handlePersonal(
 
     // PERSONAL SUMMARY
     if (path === "/api/personal/summary" && request.method === "GET") {
-      const range = dateRange({
+      const today = todayIstYmd();
+      const range = resolvePersonalDateRange({
         period: url.searchParams.get("period") ?? undefined,
         date: url.searchParams.get("date") ?? undefined,
         startDate: url.searchParams.get("startDate") ?? undefined,
-        endDate: url.searchParams.get("endDate") ?? undefined
+        endDate: url.searchParams.get("endDate") ?? undefined,
+        today,
       });
 
       const categoryFilter = url.searchParams.get("category")?.trim() ?? "";
+      const typeFilter = url.searchParams.get("type")?.trim() ?? "";
+      const paymentMethodFilter = url.searchParams.get("paymentMethod")?.trim() ?? "";
+      const searchFilter = url.searchParams.get("search")?.trim() ?? "";
 
       const allInRange = await dbAll<{
         id: number; title: string; amount_paise: number; type: "income" | "expense";
@@ -191,7 +204,7 @@ export async function handlePersonal(
       );
 
       const monthStart = `${year}-${String(month).padStart(2, "0")}-01`;
-      const monthEnd = ymd(new Date(Date.UTC(year, month, 0)));
+      const monthEnd = `${year}-${String(month).padStart(2, "0")}-${String(daysInMonth(year, month)).padStart(2, "0")}`;
       const weekStartStr = ymd(weekStart);
       const weekEndStr = ymd(weekEnd);
 
@@ -219,21 +232,89 @@ export async function handlePersonal(
             : [userId, start, end]
         );
         const spentPaise = spent?.spent ?? 0;
-        const percentUsed = Number((spentPaise / b.limit_paise * 100).toFixed(1));
+        const percentUsed = b.limit_paise > 0 ? Number((spentPaise / b.limit_paise * 100).toFixed(1)) : 0;
+        const { alertState, threshold } = evaluateBudgetAlert(percentUsed);
         return {
           ...b,
           spentPaise,
           remainingPaise: b.limit_paise - spentPaise,
           percentUsed,
-          alertState: percentUsed >= 100 ? "exceeded" : percentUsed >= 80 ? "approaching" : "ok"
+          alertState,
+          threshold,
         };
       }));
 
-      const savingsGoals = await dbAll(
+      const previousRange = resolvePreviousDateRange(range);
+      const prevTotals = await dbFirst<{ income_paise: number; expense_paise: number }>(
+        env.DB,
+        `SELECT
+           COALESCE(SUM(CASE WHEN type = 'income' THEN amount_paise ELSE 0 END), 0) AS income_paise,
+           COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_paise ELSE 0 END), 0) AS expense_paise
+         FROM personal_transactions
+         WHERE user_id = ? AND transaction_date >= ? AND transaction_date <= ?`,
+        [userId, previousRange.start, previousRange.end]
+      );
+      const prevCategories = await dbAll<{ category: string; totalPaise: number }>(
+        env.DB,
+        `SELECT category, COALESCE(SUM(amount_paise), 0) AS totalPaise
+         FROM personal_transactions
+         WHERE user_id = ? AND type = 'expense' AND transaction_date >= ? AND transaction_date <= ?
+         GROUP BY category`,
+        [userId, previousRange.start, previousRange.end]
+      );
+      const comparison = computePeriodComparison({
+        previousRange,
+        currentIncomePaise: totalIncomePaise,
+        currentExpensePaise: totalExpensePaise,
+        previousIncomePaise: prevTotals?.income_paise ?? 0,
+        previousExpensePaise: prevTotals?.expense_paise ?? 0,
+        currentCategories: categoryBreakdown,
+        previousCategories: prevCategories,
+      });
+
+      const matchingOverallBudget =
+        range.period === "weekly"
+          ? budgets.find((b) => b.scope === "overall" && b.period === "weekly")
+          : range.period === "yearly"
+          ? (() => {
+              const m = budgets.find((b) => b.scope === "overall" && b.period === "monthly");
+              return m ? { limit_paise: m.limit_paise * 12 } : undefined;
+            })()
+          : budgets.find((b) => b.scope === "overall" && b.period === "monthly");
+
+      const spendingPace = computeSpendingPace({
+        spentPaise: totalExpensePaise,
+        overallBudgetLimitPaise: matchingOverallBudget?.limit_paise ?? null,
+        incomePaise: totalIncomePaise,
+        rangeStart: range.start,
+        rangeEnd: range.end,
+        today,
+      });
+
+      const trendRows =
+        range.period === "yearly"
+          ? await dbAll(
+              env.DB,
+              `SELECT strftime('%Y-%m', transaction_date) AS month,
+                      SUM(CASE WHEN type = 'income' THEN amount_paise ELSE 0 END) AS income_paise,
+                      SUM(CASE WHEN type = 'expense' THEN amount_paise ELSE 0 END) AS expense_paise
+               FROM personal_transactions
+               WHERE user_id = ? AND transaction_date >= ? AND transaction_date <= ?
+               GROUP BY strftime('%Y-%m', transaction_date)
+               ORDER BY month ASC`,
+              [userId, range.start, range.end]
+            )
+          : monthlySpending;
+
+      const savingsGoals = await dbAll<{
+        id: number; title: string; target_paise: number; current_saved_paise: number;
+        target_date: string | null; notes: string; created_at: string;
+      }>(
         env.DB,
         "SELECT * FROM personal_savings_goals WHERE user_id = ? ORDER BY created_at DESC",
         [userId]
       );
+      const goalGuidance = savingsGoals.map((g) => computeGoalGuidance(g, today));
 
       const customCategories = await dbAll<{
         id: number; name: string; type: "income" | "expense"; color: string;
@@ -243,9 +324,16 @@ export async function handlePersonal(
         [userId]
       );
 
-      const transactions = categoryFilter
-        ? allInRange.filter(tx => tx.category === categoryFilter)
-        : allInRange;
+      const paymentMethods = Array.from(
+        new Set(allInRange.map((tx) => (tx.payment_method || "").trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b));
+
+      const transactions = applyFilters(allInRange, {
+        category: categoryFilter,
+        type: typeFilter,
+        paymentMethod: paymentMethodFilter,
+        search: searchFilter,
+      });
 
       return json({
         range,
@@ -261,11 +349,15 @@ export async function handlePersonal(
           highestSpendingCategory: categoryBreakdown[0] ?? null,
           transactionCount: allInRange.length
         },
+        comparison,
+        spendingPace,
         categoryBreakdown,
         weeklySpending,
-        monthlySpending,
+        monthlySpending: trendRows,
         budgetStatuses,
         savingsGoals,
+        goalGuidance,
+        paymentMethods,
         categories: {
           expense: Array.from(new Set([
             ...EXPENSE_CATEGORIES,
@@ -461,9 +553,10 @@ export async function handlePersonal(
       const id = Number(goalMatch[1]);
       const existing = await dbFirst<{
         title: string; target_paise: number; current_saved_paise: number;
+        target_date: string | null; notes: string;
       }>(
         env.DB,
-        "SELECT title, target_paise, current_saved_paise FROM personal_savings_goals WHERE id = ? AND user_id = ?",
+        "SELECT title, target_paise, current_saved_paise, target_date, notes FROM personal_savings_goals WHERE id = ? AND user_id = ?",
         [id, userId]
       );
 
@@ -478,20 +571,43 @@ export async function handlePersonal(
 
       if (request.method === "PATCH") {
         const body = await request.json() as {
-          currentSavedPaise?: number; targetPaise?: number; title?: string;
+          currentSavedPaise?: number; depositPaise?: number; targetPaise?: number;
+          title?: string; targetDate?: string | null; notes?: string;
         };
+        let nextSaved = existing.current_saved_paise;
+        if (body.depositPaise !== undefined) {
+          const cleanDeposit = Math.round(Number(body.depositPaise));
+          if (!Number.isFinite(cleanDeposit) || cleanDeposit <= 0)
+            return json({ error: "Deposit amount must be greater than ₹0." }, 400);
+          nextSaved = existing.current_saved_paise + cleanDeposit;
+        } else if (body.currentSavedPaise !== undefined) {
+          const cleanSaved = Math.round(Number(body.currentSavedPaise));
+          if (!Number.isFinite(cleanSaved) || cleanSaved < 0)
+            return json({ error: "Saved amount cannot be negative." }, 400);
+          nextSaved = cleanSaved;
+        }
+
+        let nextTargetDate = existing.target_date;
+        if (body.targetDate !== undefined) {
+          const trimmed = (body.targetDate ?? "").trim();
+          if (trimmed === "") nextTargetDate = null;
+          else if (validDate(trimmed)) nextTargetDate = trimmed;
+          else return json({ error: "Target date must be YYYY-MM-DD." }, 400);
+        }
+
         await dbRun(
           env.DB,
           `UPDATE personal_savings_goals
-           SET title = ?, target_paise = ?, current_saved_paise = ?,
+           SET title = ?, target_paise = ?, current_saved_paise = ?, target_date = ?, notes = ?,
                updated_at = datetime('now')
            WHERE id = ? AND user_id = ?`,
           [
-            body.title !== undefined && body.title.trim() ? body.title.trim() : existing.title,
+            body.title !== undefined && body.title.trim().length >= 2 ? body.title.trim() : existing.title,
             body.targetPaise !== undefined && body.targetPaise > 0
               ? Math.round(body.targetPaise) : existing.target_paise,
-            body.currentSavedPaise !== undefined && body.currentSavedPaise >= 0
-              ? Math.round(body.currentSavedPaise) : existing.current_saved_paise,
+            nextSaved,
+            nextTargetDate,
+            body.notes !== undefined ? body.notes.trim() : existing.notes,
             id, userId
           ]
         );
@@ -499,30 +615,68 @@ export async function handlePersonal(
       }
     }
 
-    // CSV EXPORT
+    // CSV EXPORT (formula-safe UTF-8 BOM + DD-MM-YYYY + filter-aware)
     if (path === "/api/personal/export.csv" && request.method === "GET") {
       const order = url.searchParams.get("order") === "oldest" ? "ASC" : "DESC";
-      const rows = await dbAll<{
+      const scope = url.searchParams.get("scope") ?? "all";
+      const period = url.searchParams.get("period") ?? undefined;
+      const date = url.searchParams.get("date") ?? undefined;
+      const startDate = url.searchParams.get("startDate") ?? undefined;
+      const endDate = url.searchParams.get("endDate") ?? undefined;
+      const category = url.searchParams.get("category") ?? "";
+      const type = url.searchParams.get("type") ?? "";
+      const paymentMethod = url.searchParams.get("paymentMethod") ?? "";
+      const search = url.searchParams.get("search") ?? "";
+
+      const useFiltered =
+        scope === "filtered" ||
+        Boolean(period || startDate || endDate || category.trim() || type.trim() || paymentMethod.trim() || search.trim());
+
+      type CsvRow = {
         id: number; transaction_date: string; type: string; category: string;
         title: string; payment_method: string; amount_paise: number; notes: string;
-      }>(
-        env.DB,
-        `SELECT id, transaction_date, type, category, title, payment_method, amount_paise, notes
-         FROM personal_transactions WHERE user_id = ?
-         ORDER BY transaction_date ${order}, id ${order}`,
-        [userId]
-      );
+      };
+
+      let rows: CsvRow[];
+      if (useFiltered && (period || (startDate && endDate))) {
+        const range = resolvePersonalDateRange({
+          period: period || "custom",
+          date,
+          startDate,
+          endDate,
+          today: todayIstYmd(),
+        });
+        rows = await dbAll<CsvRow>(
+          env.DB,
+          `SELECT id, transaction_date, type, category, title, payment_method, amount_paise, notes
+           FROM personal_transactions
+           WHERE user_id = ? AND transaction_date >= ? AND transaction_date <= ?
+           ORDER BY transaction_date ${order}, id ${order}`,
+          [userId, range.start, range.end]
+        );
+      } else {
+        rows = await dbAll<CsvRow>(
+          env.DB,
+          `SELECT id, transaction_date, type, category, title, payment_method, amount_paise, notes
+           FROM personal_transactions WHERE user_id = ?
+           ORDER BY transaction_date ${order}, id ${order}`,
+          [userId]
+        );
+      }
+
+      if (useFiltered) {
+        rows = applyFilters(rows, { category, type, paymentMethod, search });
+      }
 
       const lines = [
         ["ID", "Date", "Type", "Category", "Title", "Payment Method", "Amount (INR)", "Notes"],
         ...rows.map(r => [
-          r.id, r.transaction_date, r.type, r.category, r.title,
+          r.id, formatCsvDate(r.transaction_date), r.type, r.category, r.title,
           r.payment_method, (r.amount_paise / 100).toFixed(2), r.notes
         ])
       ];
 
-      const csv = lines.map(row => row.map(csvCell).join(",")).join("\r\n");
-      return new Response("\uFEFF" + csv, {
+      return new Response(csvDocument(lines), {
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": 'attachment; filename="settleup-personal-tracker.csv"'

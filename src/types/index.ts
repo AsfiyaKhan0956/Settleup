@@ -213,7 +213,8 @@ export interface PersonalBudgetStatus {
   spentPaise: number;
   remainingPaise: number;
   percentUsed: number;
-  alertState: 'ok' | 'approaching' | 'exceeded';
+  alertState: 'ok' | 'approaching' | 'critical' | 'exceeded';
+  threshold?: 0 | 75 | 90 | 100;
 }
 
 export interface PersonalSavingsGoal {
@@ -226,12 +227,60 @@ export interface PersonalSavingsGoal {
   created_at: string;
 }
 
+export interface PersonalGoalGuidance {
+  goalId: number;
+  percentComplete: number;
+  remainingPaise: number;
+  daysRemaining: number | null;
+  isCompleted: boolean;
+  isOverdue: boolean;
+  suggestedDailyPaise: number | null;
+  suggestedMonthlyPaise: number | null;
+}
+
+export interface PersonalSpendingPace {
+  totalDays: number;
+  elapsedDays: number;
+  remainingDays: number;
+  isPeriodComplete: boolean;
+  isFuturePeriod: boolean;
+  spentPaise: number;
+  referenceCapPaise: number | null;
+  referenceSource: 'overall_budget' | 'recorded_income' | 'none';
+  remainingCapPaise: number | null;
+  currentDailyAvgPaise: number;
+  safeDailyAllowancePaise: number | null;
+  projectedTotalPaise: number;
+  expectedSpentByNowPaise: number | null;
+  paceRatioPercent: number | null;
+  status: 'on_track' | 'slightly_fast' | 'overspending' | 'completed' | 'no_budget';
+  message: string;
+}
+
+export interface PersonalComparison {
+  previousRange: { start: string; end: string; label: string };
+  previousIncomePaise: number;
+  previousExpensePaise: number;
+  incomeDeltaPaise: number;
+  incomeDeltaPercent: number | null;
+  expenseDeltaPaise: number;
+  expenseDeltaPercent: number | null;
+  categoryChanges: Array<{
+    category: string;
+    currentPaise: number;
+    previousPaise: number;
+    deltaPaise: number;
+    deltaPercent: number | null;
+  }>;
+}
+
 export interface PersonalSummaryPayload {
   range: {
-    period: 'daily' | 'weekly' | 'monthly' | 'custom';
+    period: 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
     start: string;
     end: string;
     anchorDate: string;
+    label?: string;
   };
   summary: {
     totalIncomePaise: number;
@@ -243,11 +292,15 @@ export interface PersonalSummaryPayload {
     highestSpendingCategory: { category: string; totalPaise: number; count: number } | null;
     transactionCount: number;
   };
+  comparison?: PersonalComparison;
+  spendingPace?: PersonalSpendingPace;
   categoryBreakdown: Array<{ category: string; totalPaise: number; count: number }>;
   weeklySpending: Array<{ dayLabel: string; date: string; totalPaise: number }>;
   monthlySpending: Array<{ month: string; income_paise: number; expense_paise: number }>;
   budgetStatuses: PersonalBudgetStatus[];
   savingsGoals: PersonalSavingsGoal[];
+  goalGuidance?: PersonalGoalGuidance[];
+  paymentMethods?: string[];
   categories: {
     expense: string[];
     income: string[];

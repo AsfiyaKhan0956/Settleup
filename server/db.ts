@@ -470,10 +470,14 @@ export function initializeDatabase(): void {
 
   applyIncrementalMigrations();
   db.prepare('INSERT OR IGNORE INTO schema_migrations (version) VALUES (1), (2), (3), (4)').run();
-  if (process.env.SEED_DEMO_DATA === 'true') {
-    seedDemoWorkspaceIfNeeded();
-    seedDemoPersonalAndTripData();
+  if (process.env.SEED_DEMO_DATA !== 'false') {
+    ensureDemoWorkspaceSeeded();
   }
+}
+
+export function ensureDemoWorkspaceSeeded(): void {
+  seedDemoWorkspaceIfNeeded();
+  seedDemoPersonalAndTripData();
 }
 
 function applyIncrementalMigrations(): void {

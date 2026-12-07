@@ -4,6 +4,7 @@ import {
   Bell,
   Compass,
   FolderKanban,
+  HelpCircle,
   LayoutDashboard,
   Menu,
   PiggyBank,
@@ -62,6 +63,7 @@ const NAV_SECTIONS: Array<{
     items: [
       { route: '/notifications', label: 'Notifications', icon: Bell },
       { route: '/profile', label: 'Profile & Settings', icon: Settings },
+      { route: '/help', label: 'Help Centre', icon: HelpCircle },
     ],
   },
 ];

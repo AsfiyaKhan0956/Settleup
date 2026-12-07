@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
@@ -8,6 +9,8 @@ import {
   Pencil,
   PiggyBank,
   Plus,
+  Search,
+  Tag,
   Target,
   Trash2,
   Wallet,
@@ -16,7 +19,11 @@ import {
 import { apiRequest, downloadAuthenticatedCsv } from '../../services/api.ts';
 import { formatINR, rupeesToPaise } from '../../utils/currency.ts';
 import { todayLocalYmd } from '../../utils/date.ts';
-import type { PersonalSummaryPayload, PersonalTransaction } from '../../types/index.ts';
+import type {
+  PersonalSavingsGoal,
+  PersonalSummaryPayload,
+  PersonalTransaction,
+} from '../../types/index.ts';
 
 interface PersonalTrackerViewProps {
   onToast: (msg: string, tone?: 'success' | 'error') => void;
@@ -29,7 +36,7 @@ function todayYmd(): string {
 }
 
 export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToast }) => {
-  const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'custom'>('monthly');
+  const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom'>('monthly');
   const [anchorDate, setAnchorDate] = useState<string>(todayYmd());
   const [startDate, setStartDate] = useState<string>(() => {
     const d = new Date();
@@ -38,10 +45,18 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
   });
   const [endDate, setEndDate] = useState<string>(todayYmd());
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState<string>('');
 
   const [data, setData] = useState<PersonalSummaryPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [exportOrderOpen, setExportOrderOpen] = useState(false);
+  const [exportScope, setExportScope] = useState<'filtered' | 'all'>('filtered');
+
+  // Manage custom categories modal
+  const [catManagerOpen, setCatManagerOpen] = useState(false);
+  const [deletingCatId, setDeletingCatId] = useState<number | null>(null);
 
   // Add/Edit Transaction modal
   const [txModalOpen, setTxModalOpen] = useState(false);
@@ -64,15 +79,27 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
   const [budgetPeriod, setBudgetPeriod] = useState<'monthly' | 'weekly'>('monthly');
   const [budgetLimit, setBudgetLimit] = useState('');
 
-  // Savings goal form
+  // Savings goal form (create or edit)
   const [goalModalOpen, setGoalModalOpen] = useState(false);
+  const [editingGoal, setEditingGoal] = useState<PersonalSavingsGoal | null>(null);
   const [goalTitle, setGoalTitle] = useState('');
   const [goalTarget, setGoalTarget] = useState('');
   const [goalSaved, setGoalSaved] = useState('');
   const [goalDate, setGoalDate] = useState('');
+  const [goalNotes, setGoalNotes] = useState('');
 
-  const loadSummary = () => {
-    setLoading(true);
+  // Custom deposit modal for a savings goal
+  const [depositGoal, setDepositGoal] = useState<PersonalSavingsGoal | null>(null);
+  const [depositAmount, setDepositAmount] = useState('');
+  const [savingDeposit, setSavingDeposit] = useState(false);
+
+  const selectedYear = Number(anchorDate.slice(0, 4)) || new Date().getFullYear();
+  const yearOptions = useMemo(() => {
+    const cur = new Date().getFullYear();
+    return Array.from({ length: 7 }, (_, i) => cur + 1 - i);
+  }, []);
+
+  const buildFilterParams = () => {
     const params = new URLSearchParams({ period });
     if (period === 'custom') {
       params.set('startDate', startDate);
@@ -80,9 +107,16 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
     } else {
       params.set('date', anchorDate);
     }
-    if (selectedCategoryFilter) {
-      params.set('category', selectedCategoryFilter);
-    }
+    if (selectedCategoryFilter) params.set('category', selectedCategoryFilter);
+    if (typeFilter !== 'all') params.set('type', typeFilter);
+    if (paymentMethodFilter) params.set('paymentMethod', paymentMethodFilter);
+    if (searchQuery.trim()) params.set('search', searchQuery.trim());
+    return params;
+  };
+
+  const loadSummary = () => {
+    setLoading(true);
+    const params = buildFilterParams();
     apiRequest<PersonalSummaryPayload>(`/api/personal/summary?${params.toString()}`)
       .then((res) => setData(res))
       .catch((err) => onToast(err instanceof Error ? err.message : 'Unable to load personal tracker', 'error'))
@@ -90,8 +124,11 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
   };
 
   useEffect(() => {
-    loadSummary();
-  }, [period, anchorDate, startDate, endDate, selectedCategoryFilter]);
+    const timer = window.setTimeout(() => {
+      loadSummary();
+    }, searchQuery ? 200 : 0);
+    return () => window.clearTimeout(timer);
+  }, [period, anchorDate, startDate, endDate, selectedCategoryFilter, typeFilter, paymentMethodFilter, searchQuery]);
 
   const openAddModal = (defaultType: 'expense' | 'income' = 'expense') => {
     setEditingTx(null);
@@ -219,7 +256,43 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
     }
   };
 
-  const handleCreateGoal = async (e: React.FormEvent) => {
+  const handleDeleteCustomCategory = async (catId: number, catName: string) => {
+    setDeletingCatId(catId);
+    try {
+      await apiRequest(`/api/personal/categories/${catId}`, { method: 'DELETE' });
+      if (selectedCategoryFilter === catName) {
+        setSelectedCategoryFilter('');
+      }
+      onToast(`Custom category "${catName}" removed.`, 'success');
+      loadSummary();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not delete category', 'error');
+    } finally {
+      setDeletingCatId(null);
+    }
+  };
+
+  const openCreateGoalModal = () => {
+    setEditingGoal(null);
+    setGoalTitle('');
+    setGoalTarget('');
+    setGoalSaved('');
+    setGoalDate('');
+    setGoalNotes('');
+    setGoalModalOpen(true);
+  };
+
+  const openEditGoalModal = (g: PersonalSavingsGoal) => {
+    setEditingGoal(g);
+    setGoalTitle(g.title);
+    setGoalTarget((g.target_paise / 100).toFixed(2));
+    setGoalSaved((g.current_saved_paise / 100).toFixed(2));
+    setGoalDate(g.target_date || '');
+    setGoalNotes(g.notes || '');
+    setGoalModalOpen(true);
+  };
+
+  const handleSaveGoal = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetPaise = rupeesToPaise(goalTarget);
     const savedPaise = goalSaved.trim() ? rupeesToPaise(goalSaved) : 0;
@@ -227,25 +300,71 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
       onToast('Target amount must be greater than ₹0.', 'error');
       return;
     }
+    if (savedPaise < 0) {
+      onToast('Saved amount cannot be negative.', 'error');
+      return;
+    }
     try {
-      await apiRequest('/api/personal/goals', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: goalTitle.trim(),
-          targetPaise,
-          currentSavedPaise: savedPaise,
-          targetDate: goalDate || undefined,
-        }),
-      });
+      if (editingGoal) {
+        await apiRequest(`/api/personal/goals/${editingGoal.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: goalTitle.trim(),
+            targetPaise,
+            currentSavedPaise: savedPaise,
+            targetDate: goalDate || null,
+            notes: goalNotes.trim(),
+          }),
+        });
+        onToast('Savings goal updated.', 'success');
+      } else {
+        await apiRequest('/api/personal/goals', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: goalTitle.trim(),
+            targetPaise,
+            currentSavedPaise: savedPaise,
+            targetDate: goalDate || undefined,
+            notes: goalNotes.trim(),
+          }),
+        });
+        onToast('Savings goal added.', 'success');
+      }
       setGoalModalOpen(false);
+      setEditingGoal(null);
       setGoalTitle('');
       setGoalTarget('');
       setGoalSaved('');
       setGoalDate('');
-      onToast('Savings goal added.', 'success');
+      setGoalNotes('');
       loadSummary();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to save goal', 'error');
+    }
+  };
+
+  const handleCustomDeposit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!depositGoal) return;
+    const paise = rupeesToPaise(depositAmount);
+    if (paise <= 0) {
+      onToast('Deposit amount must be greater than ₹0.', 'error');
+      return;
+    }
+    setSavingDeposit(true);
+    try {
+      await apiRequest(`/api/personal/goals/${depositGoal.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ depositPaise: paise }),
+      });
+      onToast(`Added ${formatINR(paise)} toward "${depositGoal.title}".`, 'success');
+      setDepositGoal(null);
+      setDepositAmount('');
+      loadSummary();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to add deposit', 'error');
+    } finally {
+      setSavingDeposit(false);
     }
   };
 
@@ -260,6 +379,31 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
   }, [data, txType]);
 
   const budgetAlerts = (data?.budgetStatuses ?? []).filter((b) => b.alertState !== 'ok');
+
+  const paymentMethodOptions = useMemo(() => {
+    const defaults = ['UPI', 'Bank Transfer', 'Debit / Credit Card', 'Cash', 'Auto-Debit'];
+    const merged = new Set([...defaults, ...(data?.paymentMethods ?? [])]);
+    return Array.from(merged).filter(Boolean);
+  }, [data]);
+
+  const goalGuidanceMap = useMemo(() => {
+    const map = new Map<number, NonNullable<PersonalSummaryPayload['goalGuidance']>[number]>();
+    for (const g of data?.goalGuidance ?? []) {
+      map.set(g.goalId, g);
+    }
+    return map;
+  }, [data]);
+
+  const hasActiveTxFilters = Boolean(
+    selectedCategoryFilter || typeFilter !== 'all' || paymentMethodFilter || searchQuery.trim()
+  );
+
+  const resetTxFilters = () => {
+    setSelectedCategoryFilter('');
+    setTypeFilter('all');
+    setPaymentMethodFilter('');
+    setSearchQuery('');
+  };
 
   if (loading && !data) {
     return (
@@ -278,7 +422,14 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
 
   const exportPersonalCsv = async (order: 'newest' | 'oldest') => {
     try {
-      await downloadAuthenticatedCsv(`/api/personal/export.csv?order=${order}`, 'settleup-personal-tracker.csv');
+      const params = exportScope === 'filtered' ? buildFilterParams() : new URLSearchParams();
+      params.set('scope', exportScope);
+      params.set('order', order);
+      const filename =
+        exportScope === 'filtered' && data?.range
+          ? `settleup-personal-${data.range.start}-to-${data.range.end}.csv`
+          : 'settleup-personal-all.csv';
+      await downloadAuthenticatedCsv(`/api/personal/export.csv?${params.toString()}`, filename);
       setExportOrderOpen(false);
     } catch {
       onToast('CSV export failed.', 'error');
@@ -289,13 +440,35 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
     <div className="space-y-7">
       {exportOrderOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" role="dialog" aria-modal="true" aria-labelledby="personal-csv-order-title">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
-            <h2 id="personal-csv-order-title" className="text-base font-bold text-slate-900">Choose CSV order</h2>
-            <p className="mt-1 text-sm text-slate-600">How would you like your transactions arranged?</p>
-            <div className="mt-4 grid gap-2">
-              <button type="button" onClick={() => exportPersonalCsv('newest')} className="rounded-lg bg-[#065F46] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#047857]">Newest first</button>
-              <button type="button" onClick={() => exportPersonalCsv('oldest')} className="rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Oldest first</button>
-              <button type="button" onClick={() => setExportOrderOpen(false)} className="px-4 py-2 text-sm text-slate-500 hover:text-slate-800">Cancel</button>
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl space-y-4">
+            <div>
+              <h2 id="personal-csv-order-title" className="text-base font-bold text-slate-900">Export Personal CSV</h2>
+              <p className="mt-1 text-sm text-slate-600">Choose whether to export only your current view or all entries.</p>
+            </div>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => setExportScope('filtered')}
+                className={`py-2 rounded-md cursor-pointer ${
+                  exportScope === 'filtered' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                Current filtered
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportScope('all')}
+                className={`py-2 rounded-md cursor-pointer ${
+                  exportScope === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                All entries
+              </button>
+            </div>
+            <div className="grid gap-2">
+              <button type="button" onClick={() => exportPersonalCsv('newest')} className="rounded-lg bg-[#065F46] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#047857] cursor-pointer">Export — Newest first</button>
+              <button type="button" onClick={() => exportPersonalCsv('oldest')} className="rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">Export — Oldest first</button>
+              <button type="button" onClick={() => setExportOrderOpen(false)} className="px-4 py-2 text-sm text-slate-500 hover:text-slate-800 cursor-pointer">Cancel</button>
             </div>
           </div>
         </div>
@@ -328,6 +501,14 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
           </button>
           <button
             type="button"
+            onClick={() => setCatManagerOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+          >
+            <Tag className="w-3.5 h-3.5" />
+            <span>Categories</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setExportOrderOpen(true)}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
           >
@@ -339,13 +520,13 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
 
       {/* Time Filter Bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-          {(['daily', 'weekly', 'monthly', 'custom'] as const).map((p) => (
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+          {(['daily', 'weekly', 'monthly', 'yearly', 'custom'] as const).map((p) => (
             <button
               key={p}
               type="button"
               onClick={() => setPeriod(p)}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md capitalize cursor-pointer ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md capitalize cursor-pointer ${
                 period === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -376,6 +557,22 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                 />
               </label>
             </>
+          ) : period === 'yearly' ? (
+            <label className="flex items-center gap-2 text-slate-600">
+              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+              <span>Selected Year:</span>
+              <select
+                value={selectedYear}
+                onChange={(e) => setAnchorDate(`${e.target.value}-01-01`)}
+                className="px-2.5 py-1.5 border border-slate-300 rounded-md font-mono-num bg-white"
+              >
+                {yearOptions.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </label>
           ) : (
             <label className="flex items-center gap-2 text-slate-600">
               <Calendar className="w-3.5 h-3.5 text-slate-400" />
@@ -396,7 +593,7 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
         </div>
       </div>
 
-      {/* Budget Alert Banner (if any budget >= 80%) */}
+      {/* Budget Alert Banner (75% approaching, 90% critical, 100%+ exceeded) */}
       {budgetAlerts.length > 0 && (
         <div className="space-y-2">
           {budgetAlerts.map((b) => (
@@ -405,6 +602,8 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
               className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 text-xs ${
                 b.alertState === 'exceeded'
                   ? 'bg-red-50 border-red-200 text-red-900'
+                  : b.alertState === 'critical'
+                  ? 'bg-orange-50 border-orange-200 text-orange-950'
                   : 'bg-amber-50 border-amber-200 text-amber-900'
               }`}
             >
@@ -415,9 +614,16 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                     {b.scope === 'overall' ? 'Overall' : b.category} ({b.period}) budget:
                   </strong>{' '}
                   Spent {formatINR(b.spentPaise)} of {formatINR(b.limit_paise)} ({b.percentUsed}%).{' '}
-                  {b.alertState === 'exceeded' ? 'Budget limit exceeded.' : 'Approaching your budget limit.'}
+                  {b.alertState === 'exceeded'
+                    ? '100% limit exceeded.'
+                    : b.alertState === 'critical'
+                    ? '90% threshold crossed — nearly out of budget.'
+                    : '75% threshold crossed — approaching limit.'}
                 </span>
               </div>
+              <span className="font-mono-num text-[11px] font-semibold shrink-0 uppercase">
+                {b.threshold ? `${b.threshold}%+` : b.alertState}
+              </span>
             </div>
           ))}
         </div>
@@ -489,6 +695,69 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
               {summary.highestSpendingCategory ? formatINR(summary.highestSpendingCategory.totalPaise) : 'No expenses yet'}
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Compact Spending Pace Strip */}
+      {data?.spendingPace && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div
+              className={`p-2 rounded-lg shrink-0 ${
+                data.spendingPace.status === 'overspending'
+                  ? 'bg-red-50 text-[#B91C1C]'
+                  : data.spendingPace.status === 'slightly_fast'
+                  ? 'bg-amber-50 text-amber-700'
+                  : 'bg-emerald-50 text-[#065F46]'
+              }`}
+            >
+              <Activity className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-slate-900">Spending Pace</span>
+                <span className="font-mono-num text-[11px] text-slate-500">
+                  Day {data.spendingPace.elapsedDays} of {data.spendingPace.totalDays}
+                  {data.spendingPace.remainingDays > 0
+                    ? ` · ${data.spendingPace.remainingDays} ${data.spendingPace.remainingDays === 1 ? 'day' : 'days'} left`
+                    : ' · No days remain'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-0.5">{data.spendingPace.message}</p>
+            </div>
+          </div>
+          {data.spendingPace.referenceCapPaise !== null && (
+            <div className="flex flex-wrap items-center gap-5 text-xs shrink-0">
+              <div>
+                <p className="text-[11px] text-slate-500">
+                  Remaining ({data.spendingPace.referenceSource === 'overall_budget' ? 'budget' : 'income'})
+                </p>
+                <p
+                  className={`font-mono-num font-bold ${
+                    (data.spendingPace.remainingCapPaise ?? 0) < 0 ? 'text-[#B91C1C]' : 'text-[#065F46]'
+                  }`}
+                >
+                  {(data.spendingPace.remainingCapPaise ?? 0) < 0
+                    ? `-${formatINR(Math.abs(data.spendingPace.remainingCapPaise ?? 0))}`
+                    : formatINR(data.spendingPace.remainingCapPaise ?? 0)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-slate-500">Safe Daily Allowance</p>
+                <p className="font-mono-num font-bold text-slate-900">
+                  {data.spendingPace.remainingDays === 0
+                    ? '₹0.00 (period complete)'
+                    : `${formatINR(data.spendingPace.safeDailyAllowancePaise ?? 0)}/day`}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-slate-500">Current Avg</p>
+                <p className="font-mono-num font-semibold text-slate-700">
+                  {formatINR(data.spendingPace.currentDailyAvgPaise)}/day
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -677,7 +946,11 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
 
           {/* Monthly Trend Comparison */}
           <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h2 className="font-display text-base font-bold text-slate-900">Monthly Income vs Expenses (Last 6 Months)</h2>
+            <h2 className="font-display text-base font-bold text-slate-900">
+              {period === 'yearly'
+                ? `Monthly Income vs Expenses (${selectedYear})`
+                : 'Monthly Income vs Expenses (Last 6 Months)'}
+            </h2>
             {data.monthlySpending.length === 0 ? (
               <div className="h-44 flex items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-lg">
                 Add personal transactions to see multi-month comparisons.
@@ -735,7 +1008,7 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                 </button>
                 <button
                   type="button"
-                  onClick={() => setGoalModalOpen(true)}
+                  onClick={openCreateGoalModal}
                   className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
                 >
                   + Goal
@@ -751,15 +1024,17 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
               <div className="space-y-4">
                 {data.budgetStatuses.map((b) => (
                   <div key={b.id} className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-800">
+                    <div className="flex items-center justify-between text-xs gap-2">
+                      <span className="font-semibold text-slate-800 truncate">
                         {b.scope === 'overall' ? 'Overall' : b.category} · {b.period}
                       </span>
-                      <div className="flex items-center gap-2 font-mono-num">
+                      <div className="flex items-center gap-2 font-mono-num shrink-0">
                         <span
                           className={
                             b.alertState === 'exceeded'
                               ? 'text-[#B91C1C] font-semibold'
+                              : b.alertState === 'critical'
+                              ? 'text-orange-700 font-semibold'
                               : b.alertState === 'approaching'
                               ? 'text-amber-700 font-semibold'
                               : 'text-slate-700'
@@ -770,8 +1045,13 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiRequest(`/api/personal/budgets/${b.id}`, { method: 'DELETE' });
-                            loadSummary();
+                            try {
+                              await apiRequest(`/api/personal/budgets/${b.id}`, { method: 'DELETE' });
+                              onToast('Budget removed.', 'success');
+                              loadSummary();
+                            } catch (err) {
+                              onToast(err instanceof Error ? err.message : 'Unable to delete budget', 'error');
+                            }
                           }}
                           aria-label="Delete budget"
                           className="text-slate-400 hover:text-red-700 cursor-pointer"
@@ -785,6 +1065,8 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                         className={`h-full rounded-full ${
                           b.alertState === 'exceeded'
                             ? 'bg-[#B91C1C]'
+                            : b.alertState === 'critical'
+                            ? 'bg-orange-600'
                             : b.alertState === 'approaching'
                             ? 'bg-amber-500'
                             : 'bg-[#065F46]'
@@ -796,13 +1078,26 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                 ))}
 
                 {data.savingsGoals.map((g) => {
-                  const pct = g.target_paise > 0 ? Math.min(100, Math.round((g.current_saved_paise / g.target_paise) * 100)) : 0;
+                  const guidance = goalGuidanceMap.get(g.id);
+                  const pct =
+                    guidance?.percentComplete ??
+                    (g.target_paise > 0 ? Math.min(100, Math.round((g.current_saved_paise / g.target_paise) * 100)) : 0);
                   return (
-                    <div key={g.id} className="pt-2 border-t border-slate-100 space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
+                    <div key={g.id} className="pt-2.5 border-t border-slate-100 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-slate-800 flex items-center gap-1.5">
-                          <Target className="w-3.5 h-3.5 text-[#065F46]" />
-                          {g.title}
+                          <Target className="w-3.5 h-3.5 text-[#065F46] shrink-0" />
+                          <span>{g.title}</span>
+                          {guidance?.isCompleted && (
+                            <span className="text-[10px] font-semibold text-[#065F46] bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                              Completed
+                            </span>
+                          )}
+                          {guidance?.isOverdue && (
+                            <span className="text-[10px] font-semibold text-[#B91C1C] bg-red-50 border border-red-200 px-1.5 py-0.5 rounded">
+                              Overdue
+                            </span>
+                          )}
                         </span>
                         <div className="flex items-center gap-2 font-mono-num">
                           <span className="text-slate-700">
@@ -811,12 +1106,16 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/api/personal/goals/${g.id}`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ currentSavedPaise: g.current_saved_paise + 50000 }),
-                              });
-                              onToast('Added ₹500.00 toward savings goal.', 'success');
-                              loadSummary();
+                              try {
+                                await apiRequest(`/api/personal/goals/${g.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ depositPaise: 50000 }),
+                                });
+                                onToast('Added ₹500.00 toward savings goal.', 'success');
+                                loadSummary();
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : 'Unable to update goal', 'error');
+                              }
                             }}
                             className="text-[11px] font-semibold text-[#065F46] hover:underline cursor-pointer"
                           >
@@ -824,9 +1123,32 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                           </button>
                           <button
                             type="button"
+                            onClick={() => {
+                              setDepositGoal(g);
+                              setDepositAmount('');
+                            }}
+                            className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 hover:underline cursor-pointer"
+                          >
+                            +Add
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditGoalModal(g)}
+                            aria-label="Edit savings goal"
+                            className="text-slate-400 hover:text-slate-900 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={async () => {
-                              await apiRequest(`/api/personal/goals/${g.id}`, { method: 'DELETE' });
-                              loadSummary();
+                              try {
+                                await apiRequest(`/api/personal/goals/${g.id}`, { method: 'DELETE' });
+                                onToast('Savings goal deleted.', 'success');
+                                loadSummary();
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : 'Unable to delete goal', 'error');
+                              }
                             }}
                             aria-label="Delete savings goal"
                             className="text-slate-400 hover:text-red-700 cursor-pointer"
@@ -836,8 +1158,29 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                         </div>
                       </div>
                       <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                        <div className="h-full bg-[#059669] rounded-full" style={{ width: `${pct}%` }} />
+                        <div className="h-full bg-[#059669] rounded-full" style={{ width: `${Math.min(100, pct)}%` }} />
                       </div>
+                      {(g.target_date || guidance?.suggestedDailyPaise) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <span className="font-mono-num">
+                            {g.target_date
+                              ? `Target: ${g.target_date}${
+                                  guidance && guidance.daysRemaining !== null && !guidance.isCompleted
+                                    ? ` (${guidance.daysRemaining}d left)`
+                                    : ''
+                                }`
+                              : 'No target date'}
+                          </span>
+                          {guidance && !guidance.isCompleted && guidance.suggestedDailyPaise !== null && (
+                            <span className="font-mono-num text-slate-600">
+                              Save ~{formatINR(guidance.suggestedDailyPaise)}/day
+                              {guidance.suggestedMonthlyPaise !== null
+                                ? ` · ${formatINR(guidance.suggestedMonthlyPaise)}/mo`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -849,24 +1192,78 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
 
       {/* Transactions Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-base font-bold text-slate-900">
-              {selectedCategoryFilter ? `Transactions in "${selectedCategoryFilter}"` : 'Personal Transactions'}
-            </h2>
-            <p className="text-xs text-slate-500">
-              {data?.transactions.length ?? 0} entries in selected date range
-            </p>
+        <div className="px-6 py-4 border-b border-slate-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">
+                {selectedCategoryFilter ? `Transactions in "${selectedCategoryFilter}"` : 'Personal Transactions'}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {data?.transactions.length ?? 0} entries matching selected range and filters
+              </p>
+            </div>
+            {hasActiveTxFilters && (
+              <button
+                type="button"
+                onClick={resetTxFilters}
+                className="px-3 py-1.5 text-xs font-semibold text-[#065F46] bg-emerald-50 border border-emerald-200 rounded-lg cursor-pointer"
+              >
+                Reset filters
+              </button>
+            )}
           </div>
-          {selectedCategoryFilter && (
-            <button
-              type="button"
-              onClick={() => setSelectedCategoryFilter('')}
-              className="px-3 py-1.5 text-xs font-semibold text-[#065F46] bg-emerald-50 border border-emerald-200 rounded-lg cursor-pointer"
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <label className="relative block">
+              <span className="sr-only">Search personal transactions</span>
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search title, notes, category..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              />
+            </label>
+            <select
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value as 'all' | 'income' | 'expense')}
+              aria-label="Filter by transaction type"
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
             >
-              Showing: {selectedCategoryFilter} × Clear
-            </button>
-          )}
+              <option value="all">All types (Income &amp; Expense)</option>
+              <option value="expense">Expenses only</option>
+              <option value="income">Income only</option>
+            </select>
+            <select
+              value={paymentMethodFilter}
+              onChange={(e) => setPaymentMethodFilter(e.target.value)}
+              aria-label="Filter by payment method"
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">All payment methods</option>
+              {paymentMethodOptions.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <select
+              value={selectedCategoryFilter}
+              onChange={(e) => setSelectedCategoryFilter(e.target.value)}
+              aria-label="Filter by category"
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">All categories</option>
+              {Array.from(
+                new Set([...(data?.categories.expense ?? []), ...(data?.categories.income ?? [])])
+              ).map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {!data || data.transactions.length === 0 ? (
@@ -1184,17 +1581,27 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
         </div>
       )}
 
-      {/* Savings Goal Modal */}
+      {/* Savings Goal Modal (Create / Edit) */}
       {goalModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-slate-900">Add Savings Goal</h2>
-              <button type="button" onClick={() => setGoalModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <h2 className="font-display text-lg font-bold text-slate-900">
+                {editingGoal ? 'Edit Savings Goal' : 'Add Savings Goal'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setGoalModalOpen(false);
+                  setEditingGoal(null);
+                }}
+                aria-label="Close modal"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleCreateGoal} className="space-y-3.5">
+            <form onSubmit={handleSaveGoal} className="space-y-3.5">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Goal Title</label>
                 <input
@@ -1211,6 +1618,7 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                   <label className="block text-xs font-medium text-slate-700 mb-1">Target Amount (₹)</label>
                   <input
                     type="number"
+                    step="0.01"
                     min="1"
                     value={goalTarget}
                     onChange={(e) => setGoalTarget(e.target.value)}
@@ -1223,6 +1631,7 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                   <label className="block text-xs font-medium text-slate-700 mb-1">Already Saved (₹)</label>
                   <input
                     type="number"
+                    step="0.01"
                     min="0"
                     value={goalSaved}
                     onChange={(e) => setGoalSaved(e.target.value)}
@@ -1240,15 +1649,147 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
                   className="w-full px-3.5 py-2 text-sm font-mono-num border border-slate-300 rounded-lg"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={goalNotes}
+                  onChange={(e) => setGoalNotes(e.target.value)}
+                  placeholder="Optional note or milestone"
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setGoalModalOpen(false)} className="px-4 py-2 text-sm border border-slate-300 rounded-lg cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGoalModalOpen(false);
+                    setEditingGoal(null);
+                  }}
+                  className="px-4 py-2 text-sm border border-slate-300 rounded-lg cursor-pointer"
+                >
                   Cancel
                 </button>
                 <button type="submit" className="px-4 py-2 text-sm font-semibold text-white bg-[#065F46] rounded-lg cursor-pointer">
-                  Save Goal
+                  {editingGoal ? 'Save Changes' : 'Save Goal'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Deposit Modal */}
+      {depositGoal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-sm w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-bold text-slate-900">Add Deposit to Goal</h2>
+              <button
+                type="button"
+                onClick={() => setDepositGoal(null)}
+                aria-label="Close modal"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              <strong>{depositGoal.title}</strong> · Currently saved{' '}
+              <span className="font-mono-num font-semibold">{formatINR(depositGoal.current_saved_paise)}</span> of{' '}
+              <span className="font-mono-num font-semibold">{formatINR(depositGoal.target_paise)}</span>
+            </p>
+            <form onSubmit={handleCustomDeposit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Deposit Amount (₹ INR)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={depositAmount}
+                  onChange={(e) => setDepositAmount(e.target.value)}
+                  placeholder="250.00"
+                  required
+                  className="w-full px-3.5 py-2 text-sm font-mono-num border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDepositGoal(null)}
+                  className="px-4 py-2 text-sm border border-slate-300 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDeposit}
+                  className="px-4 py-2 text-sm font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  {savingDeposit ? 'Adding...' : 'Add Deposit'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Category Manager Modal */}
+      {catManagerOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-bold text-slate-900">Manage Custom Categories</h2>
+              <button
+                type="button"
+                onClick={() => setCatManagerOpen(false)}
+                aria-label="Close modal"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Built-in categories are always available. Remove any custom category you no longer need (existing transactions keep their saved label).
+            </p>
+            {!data || data.categories.custom.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg">
+                No custom categories yet. Create one inside “Add Personal Expense” or “Add Income”.
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                {data.categories.custom.map((c) => (
+                  <li key={c.id} className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: c.color || '#065F46' }}
+                      />
+                      <span className="font-medium text-slate-900 truncate">{c.name}</span>
+                      <span className="text-[10px] uppercase text-slate-500 font-semibold">{c.type}</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletingCatId === c.id}
+                      onClick={() => handleDeleteCustomCategory(c.id, c.name)}
+                      aria-label={`Delete category ${c.name}`}
+                      className="text-slate-400 hover:text-red-700 p-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setCatManagerOpen(false)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
           </div>
         </div>
       )}

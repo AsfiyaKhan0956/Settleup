@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, apiRequest } from '../../services/api.ts';
-import { formatINR, rupeesToPaise } from '../../utils/currency.ts';
+import { formatBalanceDisplay, formatINR, rupeesToPaise } from '../../utils/currency.ts';
 import { todayLocalYmd } from '../../utils/date.ts';
 import type {
   ManualBalanceEntry,
@@ -371,23 +371,31 @@ export const ManualTripBalancesView: React.FC<ManualTripBalancesViewProps> = ({ 
 
                 {/* Summary Strip */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="border border-slate-200 rounded-lg p-4">
-                    <p className="text-xs text-slate-500">Remaining To Pay</p>
-                    <p className="font-mono-num text-xl font-bold text-[#B91C1C] mt-1">
-                      {formatINR(detail.summary.remainingToPayPaise)}
-                    </p>
-                  </div>
-                  <div className="border border-slate-200 rounded-lg p-4">
-                    <p className="text-xs text-slate-500">Remaining To Receive</p>
-                    <p className="font-mono-num text-xl font-bold text-[#065F46] mt-1">
-                      {formatINR(detail.summary.remainingToReceivePaise)}
-                    </p>
-                  </div>
+                  {(() => {
+                    const payDisplay = formatBalanceDisplay(-detail.summary.remainingToPayPaise);
+                    const receiveDisplay = formatBalanceDisplay(detail.summary.remainingToReceivePaise);
+                    return (
+                      <>
+                        <div className="border border-slate-200 rounded-lg p-4">
+                          <p className="text-xs text-slate-500">Remaining To Pay</p>
+                          <p className={`font-mono-num text-xl font-bold mt-1 ${payDisplay.toneClass}`}>
+                            {payDisplay.text}
+                          </p>
+                        </div>
+                        <div className="border border-slate-200 rounded-lg p-4">
+                          <p className="text-xs text-slate-500">Remaining To Receive</p>
+                          <p className={`font-mono-num text-xl font-bold mt-1 ${receiveDisplay.toneClass}`}>
+                            {receiveDisplay.text}
+                          </p>
+                        </div>
+                      </>
+                    );
+                  })()}
                   <div className="border border-slate-200 rounded-lg p-4">
                     <p className="text-xs text-slate-500">Ledger Balance Check</p>
                     <p className="font-mono-num text-sm font-bold text-slate-900 mt-1.5">
                       {detail.summary.isBalanced
-                        ? 'Balanced (Payables = Receivables)'
+                        ? 'Balanced (To pay = To receive)'
                         : `Difference: ${formatINR(Math.abs(detail.summary.imbalancePaise))}`}
                     </p>
                   </div>
@@ -459,27 +467,34 @@ export const ManualTripBalancesView: React.FC<ManualTripBalancesViewProps> = ({ 
                                   </span>
                                 </div>
                                 <p className="text-xs text-slate-600">
-                                  {entry.direction === 'to_pay' ? 'Has to Pay' : 'Has to Receive'} · {entry.entry_date}
+                                  {entry.direction === 'to_pay' ? 'To pay' : 'To receive'} · {entry.entry_date}
                                   {entry.description ? ` · ${entry.description}` : ''}
                                   {entry.contact_ref ? ` · Ref: ${entry.contact_ref}` : ''}
                                 </p>
                               </div>
 
                               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                <div className="text-right mr-2">
-                                  <p
-                                    className={`font-mono-num text-sm font-bold ${
-                                      entry.direction === 'to_pay' ? 'text-[#B91C1C]' : 'text-[#065F46]'
-                                    }`}
-                                  >
-                                    {formatINR(remaining)}
-                                  </p>
-                                  {entry.settled_paise > 0 && (
-                                    <p className="font-mono-num text-[11px] text-slate-500">
-                                      of {formatINR(entry.amount_paise)}
-                                    </p>
-                                  )}
-                                </div>
+                                {(() => {
+                                  const signedRemaining =
+                                    entry.status === 'settled' || remaining === 0
+                                      ? 0
+                                      : entry.direction === 'to_receive'
+                                      ? remaining
+                                      : -remaining;
+                                  const entryDisplay = formatBalanceDisplay(signedRemaining);
+                                  return (
+                                    <div className="text-right mr-2">
+                                      <p className={`font-mono-num text-sm font-bold ${entryDisplay.toneClass}`}>
+                                        {entryDisplay.text}
+                                      </p>
+                                      {entry.settled_paise > 0 && (
+                                        <p className="font-mono-num text-[11px] text-slate-500">
+                                          of {formatINR(entry.amount_paise)}
+                                        </p>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
 
                                 {entry.status !== 'settled' && (
                                   <>

@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
 import QRCode from 'qrcode';
-import { formatINR } from '../../utils/currency.ts';
+import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
 import { UserAvatar } from '../common/BrandMark.tsx';
 import type {
   ActivityRecord,
@@ -484,16 +484,17 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                 {formatINR(group.confirmedSettledPaise)}
               </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">Your Net Group Balance</p>
-              <p
-                className={`font-mono-num text-2xl font-bold mt-1 ${
-                  myBalance > 0 ? 'text-[#065F46]' : myBalance < 0 ? 'text-[#B91C1C]' : 'text-slate-900'
-                }`}
-              >
-                {myBalance > 0 ? `+${formatINR(myBalance)}` : formatINR(myBalance)}
-              </p>
-            </div>
+            {(() => {
+              const myBalanceDisplay = formatBalanceDisplay(myBalance);
+              return (
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs text-slate-500">Your Net Group Balance</p>
+                  <p className={`font-mono-num text-2xl font-bold mt-1 ${myBalanceDisplay.toneClass}`}>
+                    {myBalanceDisplay.text}
+                  </p>
+                </div>
+              );
+            })()}
           </div>
 
           {members.length <= 1 && (
@@ -546,13 +547,14 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       <td className="py-2 text-right font-mono-num text-slate-500">
                         {formatINR(m.settlementsPaidPaise - m.settlementsReceivedPaise)}
                       </td>
-                      <td
-                        className={`py-2 text-right font-mono-num font-semibold ${
-                          m.netPaise > 0 ? 'text-[#065F46]' : m.netPaise < 0 ? 'text-[#B91C1C]' : 'text-slate-500'
-                        }`}
-                      >
-                        {m.netPaise > 0 ? `+${formatINR(m.netPaise)}` : formatINR(m.netPaise)}
-                      </td>
+                      {(() => {
+                        const memberDisplay = formatBalanceDisplay(m.netPaise);
+                        return (
+                          <td className={`py-2 text-right font-mono-num font-semibold whitespace-nowrap ${memberDisplay.toneClass}`}>
+                            {memberDisplay.text}
+                          </td>
+                        );
+                      })()}
                     </tr>
                   ))}
                 </tbody>

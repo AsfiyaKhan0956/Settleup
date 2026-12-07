@@ -9,7 +9,6 @@ import {
   type SplitMethod,
   type SplitParticipantInput,
 } from '../math.ts';
-import { todayYmd } from '../date.ts';
 
 export const expensesRouter = Router();
 

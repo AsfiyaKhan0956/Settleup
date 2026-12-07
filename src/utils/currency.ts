@@ -19,6 +19,56 @@ export function formatINR(paise: number): string {
   );
 }
 
+export interface BalanceDisplay {
+  status: 'receive' | 'pay' | 'settled';
+  label: 'To receive' | 'To pay' | 'Settled';
+  amountPaise: number;
+  formattedAmount: string;
+  text: string;
+  toneClass: string;
+}
+
+/**
+ * Formats a signed net balance (in integer paise) into a plain-English
+ * display label with an absolute rupee amount. For UI display only — never
+ * mutate or replace the underlying signed balance used in calculations.
+ */
+export function formatBalanceDisplay(netPaise: number): BalanceDisplay {
+  const amountPaise = Math.abs(netPaise);
+  const formattedAmount = formatINR(amountPaise);
+
+  if (netPaise > 0) {
+    return {
+      status: 'receive',
+      label: 'To receive',
+      amountPaise,
+      formattedAmount,
+      text: `To receive ${formattedAmount}`,
+      toneClass: 'text-[#065F46]',
+    };
+  }
+
+  if (netPaise < 0) {
+    return {
+      status: 'pay',
+      label: 'To pay',
+      amountPaise,
+      formattedAmount,
+      text: `To pay ${formattedAmount}`,
+      toneClass: 'text-[#B91C1C]',
+    };
+  }
+
+  return {
+    status: 'settled',
+    label: 'Settled',
+    amountPaise: 0,
+    formattedAmount: formatINR(0),
+    text: 'Settled',
+    toneClass: 'text-slate-600',
+  };
+}
+
 export function formatINRCompact(paise: number): string {
   const sign = paise < 0 ? '-' : '';
   const abs = Math.abs(paise) / 100;

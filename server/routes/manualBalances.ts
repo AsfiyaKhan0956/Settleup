@@ -4,7 +4,6 @@ import { todayYmd } from '../date.ts';
 import { getMembership, requireAuth, type AuthedRequest } from '../middleware.ts';
 import { formatINR, simplifyDebts, type MemberNetBalance } from '../math.ts';
 import { isValidEmail, normalizePhone } from '../security.ts';
-import { todayYmd } from '../date.ts';
 
 export const manualBalancesRouter = Router();
 

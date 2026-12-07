@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, FolderPlus, Loader2, Mail, Plus, Search, X } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
-import { formatINR } from '../../utils/currency.ts';
+import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
 import { UserAvatar } from '../common/BrandMark.tsx';
 import type { AppRoute, GroupSummary, PendingUserInvitation } from '../../types/index.ts';
 
@@ -306,22 +306,17 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                     {formatINR(g.totalExpenditurePaise)}
                   </span>
                 </div>
-                <div className="text-right">
-                  <span className="text-slate-500 block">Your balance</span>
-                  <span
-                    className={`font-mono-num font-semibold ${
-                      g.myNetBalancePaise > 0
-                        ? 'text-[#065F46]'
-                        : g.myNetBalancePaise < 0
-                        ? 'text-[#B91C1C]'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    {g.myNetBalancePaise > 0
-                      ? `+${formatINR(g.myNetBalancePaise)}`
-                      : formatINR(g.myNetBalancePaise)}
-                  </span>
-                </div>
+                {(() => {
+                  const groupBalance = formatBalanceDisplay(g.myNetBalancePaise);
+                  return (
+                    <div className="text-right">
+                      <span className="text-slate-500 block">Your balance</span>
+                      <span className={`font-mono-num font-semibold ${groupBalance.toneClass}`}>
+                        {groupBalance.text}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           ))}
