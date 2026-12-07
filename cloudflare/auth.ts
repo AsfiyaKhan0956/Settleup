@@ -17,6 +17,7 @@ import {
   setSessionCookie,
   verifyPassword
 } from "./security.ts";
+import { validateSafeImageDataUrl } from "../server/imageValidation.ts";
 
 interface UserRow {
   id: number;
@@ -154,8 +155,15 @@ export async function handleAuth(
       return json({ error: `Password requirements not met: ${errors.join(", ")}.` }, 400);
     }
 
-    if (avatarUrl && !avatarUrl.startsWith("data:image/") && !avatarUrl.startsWith("/")) {
-      return json({ error: "Invalid avatar image format." }, 400);
+    if (avatarUrl) {
+      const imgCheck = validateSafeImageDataUrl(avatarUrl, {
+        maxLength: 1_400_000,
+        allowRelativePath: true,
+        label: "Profile image"
+      });
+      if (!imgCheck.valid) {
+        return json({ error: imgCheck.error }, 400);
+      }
     }
 
     if (avatarUrl && avatarUrl.length > 1_400_000) {
@@ -316,6 +324,107 @@ if (/^\$2[aby]\$/.test(row.password_hash)) {
     }
 
     return json({ user });
+  }
+
+  if (method === "POST" && path === "/api/auth/change-password") {
+    const user = await currentUser(request, env);
+    if (!user) {
+      return json({ error: "Authentication required. Please sign in." }, 401);
+    }
+    if (user.isDemo) {
+      return json({ error: "The shared demo account password cannot be changed." }, 403);
+    }
+    const body = await readBody(request);
+    if (!body) return json({ error: "Invalid request body." }, 400);
+
+    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+
+    const row = await dbFirst<{ password_hash: string }>(
+      env.DB,
+      "SELECT password_hash FROM users WHERE id = ?",
+      [user.id]
+    );
+    if (!row || !currentPassword || !(await verifyPassword(currentPassword, row.password_hash))) {
+      return json({ error: "Current password is incorrect." }, 400);
+    }
+
+    const errs = passwordStrengthErrors(newPassword);
+    if (errs.length > 0) {
+      return json({ error: `New password requirements not met: ${errs.join(", ")}.` }, 400);
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    const currentToken = readSessionToken(request);
+    const currentTokenHash = currentToken ? await hashToken(currentToken, env.SESSION_SECRET) : null;
+
+    await dbRun(
+      env.DB,
+      "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?",
+      [nextHash, user.id]
+    );
+    if (currentTokenHash) {
+      await dbRun(
+        env.DB,
+        "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
+        [user.id, currentTokenHash]
+      );
+    } else {
+      await dbRun(env.DB, "DELETE FROM sessions WHERE user_id = ?", [user.id]);
+    }
+
+    return json({ message: "Password updated successfully. Other signed-in sessions have been logged out." });
+  }
+
+  if (method === "DELETE" && path === "/api/auth/account") {
+    const user = await currentUser(request, env);
+    if (!user) {
+      return json({ error: "Authentication required. Please sign in." }, 401);
+    }
+    if (user.isDemo) {
+      return json({ error: "The shared demo account cannot be deleted." }, 400);
+    }
+    const body = await readBody(request);
+    const currentPassword = body && typeof body.currentPassword === "string" ? body.currentPassword : "";
+    if (!currentPassword) {
+      return json({ error: "Please enter your current password to confirm account deletion." }, 400);
+    }
+
+    const row = await dbFirst<{ password_hash: string }>(
+      env.DB,
+      "SELECT password_hash FROM users WHERE id = ?",
+      [user.id]
+    );
+    if (!row || !(await verifyPassword(currentPassword, row.password_hash))) {
+      return json({ error: "Current password is incorrect." }, 403);
+    }
+
+    const membership = await dbFirst<{ group_id: number }>(
+      env.DB,
+      "SELECT group_id FROM group_members WHERE user_id = ? LIMIT 1",
+      [user.id]
+    );
+    const hasExpense = await dbFirst<{ id: number }>(
+      env.DB,
+      "SELECT id FROM expenses WHERE paid_by_user_id = ? OR created_by_user_id = ? LIMIT 1",
+      [user.id, user.id]
+    );
+    if (membership || hasExpense) {
+      return json(
+        {
+          error:
+            "Please leave or archive your groups and settle outstanding expenses before deleting your account to preserve group audit trails.",
+        },
+        400
+      );
+    }
+
+    await dbRun(env.DB, "DELETE FROM users WHERE id = ?", [user.id]);
+    return json(
+      { message: "Account deleted." },
+      200,
+      { "Set-Cookie": clearSessionCookie(request) }
+    );
   }
 
   return json({ error: "Authentication route not found." }, 404);

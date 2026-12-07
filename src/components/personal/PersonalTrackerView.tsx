@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  BarChart3,
   Calendar,
   Download,
   Pencil,
@@ -27,6 +28,7 @@ import type {
 
 interface PersonalTrackerViewProps {
   onToast: (msg: string, tone?: 'success' | 'error') => void;
+  onOpenPersonalAnalytics?: () => void;
 }
 
 const CHART_COLORS = ['#065F46', '#0F172A', '#059669', '#D97706', '#0D9488', '#475569', '#B45309', '#334155'];
@@ -35,7 +37,10 @@ function todayYmd(): string {
   return todayLocalYmd();
 }
 
-export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToast }) => {
+export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({
+  onToast,
+  onOpenPersonalAnalytics,
+}) => {
   const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom'>('monthly');
   const [anchorDate, setAnchorDate] = useState<string>(todayYmd());
   const [startDate, setStartDate] = useState<string>(() => {
@@ -515,6 +520,16 @@ export const PersonalTrackerView: React.FC<PersonalTrackerViewProps> = ({ onToas
             <Download className="w-3.5 h-3.5" />
             <span>Export CSV</span>
           </button>
+          {onOpenPersonalAnalytics && (
+            <button
+              type="button"
+              onClick={onOpenPersonalAnalytics}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#065F46] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer"
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span>View Personal Analytics</span>
+            </button>
+          )}
         </div>
       </div>
 

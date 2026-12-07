@@ -1,29 +1,58 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, AlertCircle, X } from 'lucide-react';
 import { apiRequest } from './services/api.ts';
 import type { AppRoute, AuthUser, NotificationRecord } from './types/index.ts';
-import { LandingPage } from './components/landing/LandingPage.tsx';
+import { ErrorBoundary } from './components/common/ErrorBoundary.tsx';
 import { LoginPage } from './components/auth/LoginPage.tsx';
 import { RegisterPage } from './components/auth/RegisterPage.tsx';
 import { ForgotPasswordPage } from './components/auth/ForgotPasswordPage.tsx';
-import { ErrorStatusPage, HelpCentrePage, LegalPage } from './components/public/PublicPages.tsx';
+import { ErrorStatusPage, LegalPage } from './components/public/PublicPages.tsx';
 import { AppShell } from './components/layout/AppShell.tsx';
 import { DashboardView } from './components/dashboard/DashboardView.tsx';
 import { GroupsView } from './components/groups/GroupsView.tsx';
-import { GroupWorkspaceView } from './components/groups/GroupWorkspaceView.tsx';
-import { GuestGroupView } from './components/groups/GuestGroupView.tsx';
-import { QrInviteScannerModal } from './components/groups/QrInviteScannerModal.tsx';
-import { AddExpenseView } from './components/expenses/AddExpenseView.tsx';
-import { ExpensesHistoryView } from './components/expenses/ExpensesHistoryView.tsx';
 import { BalancesView } from './components/balances/BalancesView.tsx';
-import { TripLedgerView } from './components/balances/TripLedgerView.tsx';
 import { SettlementsView, UpiQrPaymentModal, type ActivePayTarget } from './components/settlements/SettlementsView.tsx';
-import { AnalyticsView } from './components/analytics/AnalyticsView.tsx';
-import { PersonalTrackerView } from './components/personal/PersonalTrackerView.tsx';
 import { NotificationsView } from './components/notifications/NotificationsView.tsx';
 import { ProfileSettingsView } from './components/profile/ProfileSettingsView.tsx';
 import { OnboardingTour } from './components/onboarding/OnboardingTour.tsx';
 import { AiHelpAssistant } from './components/assistant/AiHelpAssistant.tsx';
+
+const LandingPage = lazy(() =>
+  import('./components/landing/LandingPage.tsx').then((m) => ({ default: m.LandingPage })),
+);
+const HelpCentrePage = lazy(() =>
+  import('./components/public/PublicPages.tsx').then((m) => ({ default: m.HelpCentrePage })),
+);
+const GroupWorkspaceView = lazy(() =>
+  import('./components/groups/GroupWorkspaceView.tsx').then((m) => ({ default: m.GroupWorkspaceView })),
+);
+const GuestGroupView = lazy(() =>
+  import('./components/groups/GuestGroupView.tsx').then((m) => ({ default: m.GuestGroupView })),
+);
+const QrInviteScannerModal = lazy(() =>
+  import('./components/groups/QrInviteScannerModal.tsx').then((m) => ({ default: m.QrInviteScannerModal })),
+);
+const AddExpenseView = lazy(() =>
+  import('./components/expenses/AddExpenseView.tsx').then((m) => ({ default: m.AddExpenseView })),
+);
+const ExpensesHistoryView = lazy(() =>
+  import('./components/expenses/ExpensesHistoryView.tsx').then((m) => ({ default: m.ExpensesHistoryView })),
+);
+const TripLedgerView = lazy(() =>
+  import('./components/balances/TripLedgerView.tsx').then((m) => ({ default: m.TripLedgerView })),
+);
+const AnalyticsView = lazy(() =>
+  import('./components/analytics/AnalyticsView.tsx').then((m) => ({ default: m.AnalyticsView })),
+);
+const PersonalTrackerView = lazy(() =>
+  import('./components/personal/PersonalTrackerView.tsx').then((m) => ({ default: m.PersonalTrackerView })),
+);
+
+const RouteLoadingFallback: React.FC = () => (
+  <div className="min-h-[240px] flex items-center justify-center p-8">
+    <div className="text-sm font-medium text-slate-500">Loading screen…</div>
+  </div>
+);
 
 const PUBLIC_ROUTES: AppRoute[] = ['/', '/login', '/register', '/forgot-password', '/help', '/privacy', '/terms', '/403', '/404', '/expired', '/guest-group'];
 const PENDING_INVITE_KEY = 'settleup_pending_invite';
@@ -123,12 +152,16 @@ export default function App() {
   }, []);
 
   const navigate = useCallback(
-    (nextRoute: AppRoute, params?: { groupId?: number; expenseId?: number; editExpenseId?: number }) => {
+    (
+      nextRoute: AppRoute,
+      params?: { groupId?: number; expenseId?: number; editExpenseId?: number; tab?: 'personal' | 'group' },
+    ) => {
       setSelectedGroupId(params?.groupId ?? null);
       setSelectedExpenseId(params?.expenseId ?? null);
       setEditExpenseId(params?.editExpenseId ?? null);
       setRoute(nextRoute);
-      window.history.pushState({}, '', nextRoute);
+      const urlPath = params?.tab ? `${nextRoute}?tab=${encodeURIComponent(params.tab)}` : nextRoute;
+      window.history.pushState({}, '', urlPath);
       window.scrollTo({ top: 0, behavior: 'auto' });
     },
     []
@@ -470,13 +503,17 @@ export default function App() {
 
       {/* QR Invite Scanner Modal */}
       {qrScannerOpen && (
-        <QrInviteScannerModal
-          onClose={() => setQrScannerOpen(false)}
-          onTokenDetected={(token) => {
-            setQrScannerOpen(false);
-            loadInvitePreview(token);
-          }}
-        />
+        <ErrorBoundary onReset={() => setQrScannerOpen(false)}>
+          <Suspense fallback={null}>
+            <QrInviteScannerModal
+              onClose={() => setQrScannerOpen(false)}
+              onTokenDetected={(token) => {
+                setQrScannerOpen(false);
+                loadInvitePreview(token);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Toast Notification */}
@@ -507,27 +544,31 @@ export default function App() {
       )}
 
       {/* Public Routes */}
-      {route === '/' && (
-        <LandingPage
-          onNavigate={navigate}
-          onDemoLogin={handleDemoLogin}
-          isAuthenticated={Boolean(user)}
-        />
-      )}
-      {route === '/login' && (
-        <LoginPage onNavigate={navigate} onSuccess={handleAuthSuccess} onDemoLogin={handleDemoLogin} />
-      )}
-      {route === '/register' && (
-        <RegisterPage onNavigate={navigate} onSuccess={handleAuthSuccess} onDemoLogin={handleDemoLogin} />
-      )}
-      {route === '/forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
-      {route === '/guest-group' && <GuestGroupView token={guestInviteToken} isAuthenticated={Boolean(user)} onJoin={(token) => { savePendingInviteToken(token); setGuestInviteToken(null); loadInvitePreview(token); navigate('/groups'); }} onGuestJoined={(token) => savePendingInviteToken(token)} onAuthNavigation={(authRoute) => { if (guestInviteToken) savePendingInviteToken(guestInviteToken); navigate(authRoute === 'register' ? '/register' : '/login'); }} onBack={() => { setGuestInviteToken(null); const previous = document.referrer; if (previous) { try { const url = new URL(previous); if (url.origin === window.location.origin && url.pathname !== '/guest-group') { window.history.back(); return; } } catch { /* Use the safe in-app fallback below. */ } } navigate(user ? '/groups' : '/'); }} />}
-      {route === '/help' && <HelpCentrePage onNavigate={navigate} isAuthenticated={Boolean(user)} />}
-      {route === '/privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
-      {route === '/terms' && <LegalPage mode="terms" onNavigate={navigate} />}
-      {route === '/403' && <ErrorStatusPage code="403" onNavigate={navigate} />}
-      {route === '/404' && <ErrorStatusPage code="404" onNavigate={navigate} />}
-      {route === '/expired' && <ErrorStatusPage code="expired" onNavigate={navigate} />}
+      <ErrorBoundary key={`pub-${route}`}>
+        <Suspense fallback={<RouteLoadingFallback />}>
+          {route === '/' && (
+            <LandingPage
+              onNavigate={navigate}
+              onDemoLogin={handleDemoLogin}
+              isAuthenticated={Boolean(user)}
+            />
+          )}
+          {route === '/login' && (
+            <LoginPage onNavigate={navigate} onSuccess={handleAuthSuccess} onDemoLogin={handleDemoLogin} />
+          )}
+          {route === '/register' && (
+            <RegisterPage onNavigate={navigate} onSuccess={handleAuthSuccess} onDemoLogin={handleDemoLogin} />
+          )}
+          {route === '/forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
+          {route === '/guest-group' && <GuestGroupView token={guestInviteToken} isAuthenticated={Boolean(user)} onJoin={(token) => { savePendingInviteToken(token); setGuestInviteToken(null); loadInvitePreview(token); navigate('/groups'); }} onGuestJoined={(token) => savePendingInviteToken(token)} onAuthNavigation={(authRoute) => { if (guestInviteToken) savePendingInviteToken(guestInviteToken); navigate(authRoute === 'register' ? '/register' : '/login'); }} onBack={() => { setGuestInviteToken(null); const previous = document.referrer; if (previous) { try { const url = new URL(previous); if (url.origin === window.location.origin && url.pathname !== '/guest-group') { window.history.back(); return; } } catch { /* Use the safe in-app fallback below. */ } } navigate(user ? '/groups' : '/'); }} />}
+          {route === '/help' && <HelpCentrePage onNavigate={navigate} isAuthenticated={Boolean(user)} />}
+          {route === '/privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
+          {route === '/terms' && <LegalPage mode="terms" onNavigate={navigate} />}
+          {route === '/403' && <ErrorStatusPage code="403" onNavigate={navigate} />}
+          {route === '/404' && <ErrorStatusPage code="404" onNavigate={navigate} />}
+          {route === '/expired' && <ErrorStatusPage code="expired" onNavigate={navigate} />}
+        </Suspense>
+      </ErrorBoundary>
 
       {/* Authenticated App Routes */}
       {!isPublic && user && (
@@ -539,7 +580,14 @@ export default function App() {
           onReplayTour={() => setShowTour(true)}
           onOpenQrScanner={() => setQrScannerOpen(true)}
         >
-          {route === '/personal' && <PersonalTrackerView onToast={showToast} />}
+          <ErrorBoundary key={`auth-${route}-${selectedGroupId ?? ''}-${editExpenseId ?? ''}`}>
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {route === '/personal' && (
+                <PersonalTrackerView
+                  onToast={showToast}
+                  onOpenPersonalAnalytics={() => navigate('/analytics', { tab: 'personal' })}
+                />
+              )}
 
           {route === '/dashboard' && (
             <DashboardView
@@ -613,15 +661,17 @@ export default function App() {
             <NotificationsView onNavigate={navigate} onUpdated={refreshUnread} />
           )}
 
-          {route === '/profile' && (
-            <ProfileSettingsView
-              user={user}
-              onUserUpdated={setUser}
-              onLogout={handleLogout}
-              onReplayTour={() => setShowTour(true)}
-              onToast={showToast}
-            />
-          )}
+              {route === '/profile' && (
+                <ProfileSettingsView
+                  user={user}
+                  onUserUpdated={setUser}
+                  onLogout={handleLogout}
+                  onReplayTour={() => setShowTour(true)}
+                  onToast={showToast}
+                />
+              )}
+            </Suspense>
+          </ErrorBoundary>
 
           {payTarget && (
             <UpiQrPaymentModal

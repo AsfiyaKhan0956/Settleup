@@ -31,6 +31,10 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [savingPass, setSavingPass] = useState(false);
 
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -90,13 +94,24 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
     }
   };
 
-  const handleDeleteAccount = async () => {
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletePassword.trim()) {
+      onToast('Enter your current password to confirm account deletion.', 'error');
+      return;
+    }
+    setDeletingAccount(true);
     try {
-      await apiRequest('/api/auth/account', { method: 'DELETE' });
+      await apiRequest('/api/auth/account', {
+        method: 'DELETE',
+        body: JSON.stringify({ currentPassword: deletePassword }),
+      });
       onToast('Account deleted.', 'success');
       onLogout();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Cannot delete account', 'error');
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -119,7 +134,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
               <label className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">
                 <Upload className="w-3.5 h-3.5" />
                 <span>Update Photo</span>
-                <input type="file" accept="image/*" onChange={handleAvatarUpload} className="sr-only" />
+                <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleAvatarUpload} className="sr-only" />
               </label>
               {avatarUrl && (
                 <button
@@ -267,14 +282,57 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
             >
               <LogOut className="w-4 h-4" /> Sign Out
             </button>
-            {!user.isDemo && (
+            {!user.isDemo && !deleteConfirmOpen && (
               <button
                 type="button"
-                onClick={handleDeleteAccount}
+                onClick={() => {
+                  setDeletePassword('');
+                  setDeleteConfirmOpen(true);
+                }}
                 className="w-full py-2 px-4 text-xs font-semibold text-red-700 hover:bg-red-50 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Delete Account (Requires settled groups)
               </button>
+            )}
+            {!user.isDemo && deleteConfirmOpen && (
+              <form
+                onSubmit={handleDeleteAccount}
+                className="p-3.5 rounded-xl border border-red-200 bg-red-50/60 space-y-2.5"
+              >
+                <p className="text-xs font-semibold text-red-900">Confirm permanent account deletion</p>
+                <p className="text-[11px] text-red-800 leading-relaxed">
+                  All your groups must be settled first. Enter your current password to continue.
+                </p>
+                <input
+                  type="password"
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  placeholder="Current password"
+                  aria-label="Current password to confirm account deletion"
+                  required
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-red-300 rounded-lg"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={deletingAccount}
+                    onClick={() => {
+                      setDeleteConfirmOpen(false);
+                      setDeletePassword('');
+                    }}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={deletingAccount || !deletePassword.trim()}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg disabled:opacity-50 cursor-pointer"
+                  >
+                    {deletingAccount ? 'Deleting…' : 'Delete Permanently'}
+                  </button>
+                </div>
+              </form>
             )}
           </div>
         </div>

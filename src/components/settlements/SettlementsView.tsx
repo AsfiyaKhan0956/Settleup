@@ -22,12 +22,13 @@ export const UpiQrPaymentModal: React.FC<{
   onToast: (msg: string, tone?: 'success' | 'error') => void;
 }> = ({ target, currentUser, onClose, onRecorded, onToast }) => {
   const [qrData, setQrData] = useState<{
-    upiUri: string;
-    upiVpa: string;
+    upiUri: string | null;
+    upiVpa: string | null;
     hasConfiguredUpi: boolean;
     paymentReference: string;
-    qrDataUrl: string;
+    qrDataUrl: string | null;
     amountRupees: string;
+    message?: string;
   } | null>(null);
   const [amountStr, setAmountStr] = useState((target.amountPaise / 100).toFixed(2));
   const [paymentMethod, setPaymentMethod] = useState('UPI');
@@ -45,9 +46,13 @@ export const UpiQrPaymentModal: React.FC<{
         amountPaise: paise,
         note: `SettleUp ${target.groupName}`,
       }),
-    }).then((res) => {
-      setQrData(res);
-    });
+    })
+      .then((res) => {
+        setQrData(res);
+      })
+      .catch(() => {
+        setQrData(null);
+      });
   };
 
   useEffect(() => {
@@ -115,33 +120,51 @@ export const UpiQrPaymentModal: React.FC<{
 
         {/* UPI QR Display */}
         {qrData && (
-          <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 flex flex-col sm:flex-row items-center gap-4">
-            <img
-              src={qrData.qrDataUrl}
-              alt="UPI payment QR code"
-              className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1.5 shrink-0"
-            />
-            <div className="space-y-2 text-xs text-slate-600 flex-1 min-w-0">
-              <p className="font-semibold text-slate-900 text-sm">Scan in GPay, PhonePe, or Paytm</p>
-              <p>
-                Recipient UPI: <span className="font-mono-num font-semibold text-slate-900">{qrData.upiVpa}</span>
-                {!qrData.hasConfiguredUpi && ' (placeholder — update in Profile)'}
-              </p>
-              <p>
-                Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(qrData.upiVpa);
-                  onToast('UPI ID copied.', 'success');
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded text-slate-700 font-medium cursor-pointer"
-              >
-                <Copy className="w-3 h-3" /> Copy UPI ID
-              </button>
+          qrData.hasConfiguredUpi && qrData.qrDataUrl && qrData.upiVpa ? (
+            <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 flex flex-col sm:flex-row items-center gap-4">
+              <img
+                src={qrData.qrDataUrl}
+                alt="UPI payment QR code"
+                className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1.5 shrink-0"
+              />
+              <div className="space-y-2 text-xs text-slate-600 flex-1 min-w-0">
+                <p className="font-semibold text-slate-900 text-sm">Scan in GPay, PhonePe, or Paytm</p>
+                <p>
+                  Recipient UPI: <span className="font-mono-num font-semibold text-slate-900">{qrData.upiVpa}</span>
+                </p>
+                <p>
+                  Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!qrData.upiVpa) return;
+                    navigator.clipboard.writeText(qrData.upiVpa);
+                    onToast('UPI ID copied.', 'success');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded text-slate-700 font-medium cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" /> Copy UPI ID
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 space-y-1.5 text-xs text-slate-600">
+              <p className="font-semibold text-slate-900 text-sm flex items-center gap-1.5">
+                <QrCode className="w-4 h-4 text-slate-400" />
+                <span>UPI QR unavailable</span>
+              </p>
+              <p>
+                {qrData.message ||
+                  `${target.receiverName} has not added a valid UPI ID in their Profile yet. Ask them to add one to generate a scannable QR, or record a cash/bank transfer below.`}
+              </p>
+              {qrData.paymentReference && (
+                <p>
+                  Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
+                </p>
+              )}
+            </div>
+          )
         )}
 
         <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">

@@ -8,6 +8,7 @@ import {
   formatUtcYmd,
   getMondayUtc,
   resolvePersonalDateRange,
+  resolvePreviousDateRange,
 } from "../server/personalAnalytics.ts";
 import {
   buildSmartAssistantReply,
@@ -61,6 +62,7 @@ async function buildCloudflareUserContext(
 ): Promise<AssistantUserContext> {
   const today = todayIstYmd();
   const monthRange = resolvePersonalDateRange({ period: "monthly", date: today, today });
+  const prevMonthRange = resolvePreviousDateRange(monthRange);
   const mon = getMondayUtc(today);
   const sun = new Date(mon);
   sun.setUTCDate(mon.getUTCDate() + 6);
@@ -76,6 +78,17 @@ async function buildCloudflareUserContext(
      WHERE user_id = ? AND transaction_date >= ? AND transaction_date <= ?`,
     [userId, monthRange.start, monthRange.end]
   )) ?? { income_paise: 0, expense_paise: 0 };
+
+  const prevMonthTotals = (await dbFirst<{ income_paise: number; expense_paise: number; tx_count: number }>(
+    env.DB,
+    `SELECT
+       COALESCE(SUM(CASE WHEN type = 'income' THEN amount_paise ELSE 0 END), 0) AS income_paise,
+       COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_paise ELSE 0 END), 0) AS expense_paise,
+       COUNT(*) AS tx_count
+     FROM personal_transactions
+     WHERE user_id = ? AND transaction_date >= ? AND transaction_date <= ?`,
+    [userId, prevMonthRange.start, prevMonthRange.end]
+  )) ?? { income_paise: 0, expense_paise: 0, tx_count: 0 };
 
   const topCategories = await dbAll<{ category: string; totalPaise: number; count: number }>(
     env.DB,
@@ -210,6 +223,9 @@ async function buildCloudflareUserContext(
     monthlyExpensePaise: monthTotals.expense_paise,
     monthlyRemainingPaise,
     savingsPercent,
+    previousMonthExpensePaise: prevMonthTotals.tx_count > 0 ? prevMonthTotals.expense_paise : null,
+    previousMonthIncomePaise: prevMonthTotals.tx_count > 0 ? prevMonthTotals.income_paise : null,
+    previousMonthLabel: prevMonthRange.label,
     topCategories,
     budgets,
     spendingPace,
@@ -234,24 +250,71 @@ export async function handleAssistant(request: Request, env: Env): Promise<Respo
     const body = (await request.json()) as {
       question?: string;
       history?: Array<{ role?: string; text?: string }>;
+      planState?: Record<string, unknown> | null;
     };
     const question = (body.question ?? "").trim();
-    if (!question || question.length > 500) {
-      return json({ error: "Please enter a question (up to 500 characters)." }, 400);
+    if (!question || question.length > 2000) {
+      return json({ error: "Please enter a message (up to 2,000 characters)." }, 400);
     }
 
     const safeHistory: AssistantHistoryItem[] = Array.isArray(body.history)
       ? body.history
-          .slice(-8)
+          .slice(-12)
           .filter((h) => (h.role === "user" || h.role === "assistant") && typeof h.text === "string")
           .map((h) => ({
             role: h.role as "user" | "assistant",
-            text: String(h.text).slice(0, 600),
+            text: String(h.text).slice(0, 1200),
           }))
       : [];
 
+    const rawPlan = body.planState;
+    const total = rawPlan && typeof rawPlan === "object" ? Math.round(Number(rawPlan.totalAvailablePaise)) : NaN;
+    const safePlan =
+      rawPlan && typeof rawPlan === "object" && Number.isFinite(total) && total > 0 && total <= 10_000_000_000
+        ? {
+            totalAvailablePaise: total,
+            periodLabel: typeof rawPlan.periodLabel === "string" ? rawPlan.periodLabel.slice(0, 64) : null,
+            days:
+              typeof rawPlan.days === "number" && Number.isFinite(rawPlan.days) && rawPlan.days >= 1 && rawPlan.days <= 365
+                ? Math.round(rawPlan.days)
+                : null,
+            fixedItems: Array.isArray(rawPlan.fixedItems)
+              ? rawPlan.fixedItems
+                  .slice(0, 25)
+                  .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+                  .map((f) => ({
+                    key: String(f.key ?? "other").slice(0, 32),
+                    label: String(f.label ?? "Item").slice(0, 64),
+                    amountPaise: Math.round(Number(f.amountPaise ?? 0)),
+                  }))
+                  .filter((f) => Number.isFinite(f.amountPaise) && f.amountPaise > 0)
+              : [],
+            flexibleKeys: Array.isArray(rawPlan.flexibleKeys)
+              ? rawPlan.flexibleKeys.slice(0, 15).map((k) => String(k).slice(0, 32))
+              : [],
+            explicitSavePercent:
+              typeof rawPlan.explicitSavePercent === "number" &&
+              rawPlan.explicitSavePercent >= 5 &&
+              rawPlan.explicitSavePercent <= 80
+                ? rawPlan.explicitSavePercent
+                : null,
+            lastBreakdown: Array.isArray(rawPlan.lastBreakdown)
+              ? rawPlan.lastBreakdown
+                  .slice(0, 30)
+                  .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+                  .map((r) => ({
+                    key: typeof r.key === "string" ? r.key.slice(0, 32) : undefined,
+                    label: String(r.label ?? "").slice(0, 64),
+                    amountPaise: Math.round(Number(r.amountPaise ?? 0)),
+                    percent: Number(r.percent ?? 0),
+                  }))
+                  .filter((r) => r.label && Number.isFinite(r.amountPaise) && r.amountPaise >= 0)
+              : [],
+          }
+        : null;
+
     const context = await buildCloudflareUserContext(env, user.id, user.full_name);
-    const reply = buildSmartAssistantReply({ question, history: safeHistory, context });
+    const reply = buildSmartAssistantReply({ question, history: safeHistory, planState: safePlan, context });
     return json(reply);
   } catch {
     return json({ error: "Unable to process assistant request right now." }, 500);

@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { db } from '../db.ts';
 import { computeGroupBalances, getMembership, requireAuth, type AuthedRequest } from '../middleware.ts';
 import { formatINR } from '../math.ts';
+import { isValidUpiVpa } from '../imageValidation.ts';
 
 export const balancesRouter = Router();
 
@@ -149,12 +150,28 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
-  const upiVpa = receiver.upi_id || `${receiver.full_name.toLowerCase().replace(/[^a-z0-9]/g, '')}@upi`;
+  const configuredUpi = (receiver.upi_id ?? '').trim();
   const amountRupees = (amt / 100).toFixed(2);
   const refTag = `SU-${gId}-${Date.now().toString().slice(-6)}`;
+
+  if (!isValidUpiVpa(configuredUpi)) {
+    res.json({
+      upiUri: null,
+      upiVpa: null,
+      hasConfiguredUpi: false,
+      receiverName: receiver.full_name,
+      amountPaise: amt,
+      amountRupees,
+      paymentReference: refTag,
+      qrDataUrl: null,
+      message: `${receiver.full_name} has not added a valid UPI ID in their profile yet. Payment QR generation is disabled until a valid UPI ID is saved.`,
+    });
+    return;
+  }
+
   const cleanNote = (note || `SettleUp ${refTag}`).slice(0, 50);
 
-  const upiUri = `upi://pay?pa=${encodeURIComponent(upiVpa)}&pn=${encodeURIComponent(
+  const upiUri = `upi://pay?pa=${encodeURIComponent(configuredUpi)}&pn=${encodeURIComponent(
     receiver.full_name
   )}&am=${amountRupees}&cu=INR&tn=${encodeURIComponent(cleanNote)}&tr=${encodeURIComponent(refTag)}`;
 
@@ -166,8 +183,8 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
 
   res.json({
     upiUri,
-    upiVpa,
-    hasConfiguredUpi: Boolean(receiver.upi_id),
+    upiVpa: configuredUpi,
+    hasConfiguredUpi: true,
     receiverName: receiver.full_name,
     amountPaise: amt,
     amountRupees,
@@ -297,9 +314,23 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
   }
 
   const membership = getMembership(st.group_id, userId);
-  if (!membership || (st.receiver_user_id !== userId && membership.role !== 'admin')) {
+  if (!membership) {
     res.status(403).json({
-      error: 'Only the payment recipient or a group admin can confirm receipt of this settlement.',
+      error: 'You do not belong to this group.',
+    });
+    return;
+  }
+
+  if (st.payer_user_id === userId) {
+    res.status(403).json({
+      error: 'The payer cannot confirm receipt of their own payment. Only the payment recipient may confirm receipt.',
+    });
+    return;
+  }
+
+  if (st.receiver_user_id !== userId) {
+    res.status(403).json({
+      error: 'Only the payment recipient can confirm receipt of this settlement.',
     });
     return;
   }
@@ -312,9 +343,7 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
   const payer = db.prepare('SELECT full_name FROM users WHERE id = ?').get(st.payer_user_id) as {
     full_name: string;
   };
-  const receiver = db.prepare('SELECT full_name FROM users WHERE id = ?').get(st.receiver_user_id) as {
-    full_name: string;
-  };
+  const actorName = req.user!.fullName;
 
   db.transaction(() => {
     db.prepare("UPDATE settlements SET status = 'confirmed', confirmed_at = datetime('now') WHERE id = ?").run(
@@ -327,7 +356,7 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
       st.group_id,
       userId,
       settlementId,
-      `${receiver.full_name} confirmed ${formatINR(st.amount_paise)} settlement from ${payer.full_name}`
+      `${actorName} confirmed receipt of ${formatINR(st.amount_paise)} settlement from ${payer.full_name}`
     );
     db.prepare(`
       INSERT INTO notifications (user_id, group_id, type, title, message, link_path)
@@ -335,7 +364,7 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
     `).run(
       st.payer_user_id,
       st.group_id,
-      `${receiver.full_name} confirmed receipt of ${formatINR(st.amount_paise)}.`
+      `${actorName} confirmed receipt of ${formatINR(st.amount_paise)}.`
     );
   })();
 

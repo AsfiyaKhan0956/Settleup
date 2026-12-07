@@ -9,6 +9,7 @@ import { isSmtpConfigured, isSmsConfigured, sendGroupInvitationEmail, sendGroupI
 export const groupsRouter = Router();
 const guestGroupViewLimiter = createRateLimiter(60_000, 60);
 const emailInviteLimiter = createRateLimiter(60_000, 5);
+const inviteDeclineLimiter = createRateLimiter(60_000, 15);
 
 function canonicalAppUrl(): string | null {
   const configured = process.env.APP_URL?.trim() ?? '';
@@ -579,8 +580,12 @@ groupsRouter.post('/invite/:token/accept', requireAuth, (req: AuthedRequest, res
   res.json({ groupId: inv.group_id, groupName: inv.group_name, alreadyMember: false });
 });
 
-groupsRouter.post('/invite/:token/decline', (req, res) => {
+groupsRouter.post('/invite/:token/decline', inviteDeclineLimiter, (req, res) => {
   const token = (req.params.token ?? '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(token)) {
+    res.status(400).json({ error: 'Invalid invitation token.' });
+    return;
+  }
   const inv = db.prepare('SELECT id, max_uses, status FROM invitations WHERE token = ?').get(token) as
     | { id: number; max_uses: number; status: string }
     | undefined;

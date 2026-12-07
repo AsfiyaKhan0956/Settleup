@@ -43,6 +43,25 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
   const [items, setItems] = useState<BillItem[]>([emptyItem()]);
   const [savingExpense, setSavingExpense] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    kind: 'expense' | 'settlement';
+    id: number;
+    title: string;
+    message: string;
+    confirmLabel: string;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !confirmBusy) {
+        setPendingConfirm(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingConfirm, confirmBusy]);
 
   const loadLedgers = async (keepId?: number | null) => {
     setLoading(true);
@@ -182,10 +201,14 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
     finally { setSavingExpense(false); }
   };
 
-  const deleteExpense = async (expenseId: number) => {
-    if (!window.confirm('Delete this trip expense? The trip totals and balances will be recalculated.')) return;
-    try { await apiRequest(`/api/trip-ledger/expenses/${expenseId}`, { method: 'DELETE' }); await loadDetail(); await loadLedgers(selectedId); onToast('Trip expense deleted.', 'success'); }
-    catch (error) { onToast(error instanceof Error ? error.message : 'Unable to delete trip expense.', 'error'); }
+  const deleteExpense = (expenseId: number) => {
+    setPendingConfirm({
+      kind: 'expense',
+      id: expenseId,
+      title: 'Delete trip expense?',
+      message: 'This trip expense will be removed and all trip totals and participant balances will be recalculated.',
+      confirmLabel: 'Delete expense',
+    });
   };
 
   const recordSettlement = async (transfer: LedgerDetail['summary']['transfers'][number]) => {
@@ -196,13 +219,44 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
     } catch (error) { onToast(error instanceof Error ? error.message : 'Unable to record settlement.', 'error'); }
   };
 
-  const undoSettlement = async (settlementId: number) => {
-    if (!window.confirm('Undo this settlement record? The outstanding balances will be recalculated.')) return;
+  const undoSettlement = (settlementId: number) => {
+    setPendingConfirm({
+      kind: 'settlement',
+      id: settlementId,
+      title: 'Undo settlement record?',
+      message: 'This settlement record will be removed and outstanding trip balances will be recalculated.',
+      confirmLabel: 'Undo settlement',
+    });
+  };
+
+  const executePendingConfirm = async () => {
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
     try {
-      await apiRequest(`/api/trip-ledger/settlements/${settlementId}`, { method: 'DELETE' });
-      await loadDetail(); await loadLedgers(selectedId);
-      onToast('Settlement record undone.', 'success');
-    } catch (error) { onToast(error instanceof Error ? error.message : 'Unable to undo settlement.', 'error'); }
+      if (pendingConfirm.kind === 'expense') {
+        await apiRequest(`/api/trip-ledger/expenses/${pendingConfirm.id}`, { method: 'DELETE' });
+        await loadDetail();
+        await loadLedgers(selectedId);
+        onToast('Trip expense deleted.', 'success');
+      } else {
+        await apiRequest(`/api/trip-ledger/settlements/${pendingConfirm.id}`, { method: 'DELETE' });
+        await loadDetail();
+        await loadLedgers(selectedId);
+        onToast('Settlement record undone.', 'success');
+      }
+      setPendingConfirm(null);
+    } catch (error) {
+      onToast(
+        error instanceof Error
+          ? error.message
+          : pendingConfirm.kind === 'expense'
+            ? 'Unable to delete trip expense.'
+            : 'Unable to undo settlement.',
+        'error',
+      );
+    } finally {
+      setConfirmBusy(false);
+    }
   };
 
   const exportCsv = async (order: 'newest' | 'oldest') => {
@@ -275,6 +329,41 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
 
       {expenseOpen && detail && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-3"><form onSubmit={saveExpense} className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"><div className="flex items-center justify-between"><h2 className="text-lg font-bold text-slate-900">{editingExpenseId ? 'Edit trip expense' : 'Add trip expense'}</h2><button type="button" onClick={() => setExpenseOpen(false)} className="rounded-lg p-2 text-slate-500"><X className="h-5 w-5"/></button></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="text-xs font-semibold text-slate-600">Bill title<input required minLength={2} value={expenseTitle} onChange={(e) => setExpenseTitle(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm" placeholder="e.g. Dinner at restaurant"/></label><label className="text-xs font-semibold text-slate-600">Expense date<input required type="date" value={expenseDate} onChange={(e) => setExpenseDate(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm"/></label><label className="text-xs font-semibold text-slate-600 sm:col-span-2">Description (optional)<input value={expenseDescription} onChange={(e) => setExpenseDescription(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm"/></label><label className="text-xs font-semibold text-slate-600 sm:col-span-2">Who paid this bill?<select required value={payerId} onChange={(e) => setPayerId(Number(e.target.value))} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm">{detail.participants.map((p) => <option key={p.id} value={p.id}>{p.display_name}</option>)}</select></label></div><div className="mt-5 flex items-center justify-between"><h3 className="font-semibold text-slate-900">Items and actual consumers</h3><button type="button" onClick={() => setItems((old) => [...old, emptyItem(detail.participants.map((p) => p.id))])} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold"><Plus className="h-3.5 w-3.5"/> Add item</button></div><div className="mt-3 space-y-3">{items.map((item, index) => <div key={index} className="rounded-xl border border-slate-200 p-3"><div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_130px_100px_40px]"><label className="text-[11px] font-semibold text-slate-500">Item name<input required value={item.name} onChange={(e) => setItems((old) => old.map((v, i) => i === index ? { ...v, name: e.target.value } : v))} className="mt-1 w-full rounded-lg border border-slate-300 p-2 text-sm" placeholder="Tea, coffee, snacks…"/></label><label className="text-[11px] font-semibold text-slate-500">Unit price (₹)<input required type="number" min="0.01" step="0.01" value={item.unitPrice} onChange={(e) => setItems((old) => old.map((v, i) => i === index ? { ...v, unitPrice: e.target.value } : v))} className="mt-1 w-full rounded-lg border border-slate-300 p-2 text-sm"/></label><label className="text-[11px] font-semibold text-slate-500">Quantity<input required type="number" min="1" step="1" value={item.quantity} onChange={(e) => setItems((old) => old.map((v, i) => i === index ? { ...v, quantity: e.target.value } : v))} className="mt-1 w-full rounded-lg border border-slate-300 p-2 text-sm"/></label><button type="button" disabled={items.length === 1} onClick={() => setItems((old) => old.filter((_, i) => i !== index))} className="mt-5 rounded-lg p-2 text-slate-400 hover:text-red-600 disabled:opacity-30" title="Remove item"><Trash2 className="h-4 w-4"/></button></div><div className="mt-3"><p className="mb-2 text-[11px] font-semibold text-slate-500">Who consumed this item?</p><div className="flex flex-wrap gap-2">{detail.participants.map((participant) => <label key={participant.id} className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs ${item.participantIds.includes(participant.id) ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-slate-200 text-slate-600'}`}><input type="checkbox" checked={item.participantIds.includes(participant.id)} onChange={(e) => setItems((old) => old.map((v, i) => i === index ? { ...v, participantIds: e.target.checked ? [...v.participantIds, participant.id] : v.participantIds.filter((id) => id !== participant.id) } : v))}/>{participant.display_name}</label>)}</div></div></div>)}</div><div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4"><div><p className="text-xs text-slate-500">Calculated bill total</p><p className="text-xl font-bold text-slate-900">{formatINR(totalBillPaise)}</p></div><div className="flex gap-2"><button type="button" onClick={() => setExpenseOpen(false)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm">Cancel</button><button disabled={savingExpense} className="rounded-lg bg-[#065F46] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{savingExpense ? 'Saving…' : 'Save expense'}</button></div></div></form></div>}
       {exportOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4"><div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl"><h2 className="font-bold text-slate-900">Export Quick Split CSV</h2><p className="mt-1 text-sm text-slate-600">Choose the order for expenses and settlements.</p><div className="mt-4 grid grid-cols-2 gap-2"><button type="button" onClick={() => exportCsv('newest')} className="rounded-lg bg-[#065F46] px-3 py-2.5 text-sm font-semibold text-white">Newest first</button><button type="button" onClick={() => exportCsv('oldest')} className="rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-700">Oldest first</button></div><button type="button" onClick={() => setExportOpen(false)} className="mt-3 w-full rounded-lg px-3 py-2 text-sm text-slate-500">Cancel</button></div></div>}
+      {pendingConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="trip-ledger-confirm-title"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl space-y-4">
+            <div className="space-y-1.5">
+              <h2 id="trip-ledger-confirm-title" className="font-display text-base font-bold text-slate-900">
+                {pendingConfirm.title}
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">{pendingConfirm.message}</p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setPendingConfirm(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={executePendingConfirm}
+                className="rounded-lg bg-red-700 hover:bg-red-800 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {confirmBusy ? 'Working…' : pendingConfirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 

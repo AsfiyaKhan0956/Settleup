@@ -15,6 +15,7 @@ import {
 } from '../security.ts';
 import { loadUserById, requireAuth, type AuthedRequest } from '../middleware.ts';
 import { isSmtpConfigured, sendPasswordResetEmail } from '../mailer.ts';
+import { validateSafeImageDataUrl } from '../imageValidation.ts';
 
 export const authRouter = Router();
 const authLimiter = createRateLimiter(60_000, 30);
@@ -64,13 +65,16 @@ authRouter.post('/register', authLimiter, (req, res) => {
     return;
   }
 
-  if (avatarUrl && !avatarUrl.startsWith('data:image/') && !avatarUrl.startsWith('/')) {
-    res.status(400).json({ error: 'Invalid avatar image format.' });
-    return;
-  }
-  if (avatarUrl && avatarUrl.length > 1_400_000) {
-    res.status(400).json({ error: 'Profile image is too large (max ~1 MB).' });
-    return;
+  if (avatarUrl) {
+    const imgCheck = validateSafeImageDataUrl(avatarUrl, {
+      maxLength: 1_400_000,
+      allowRelativePath: true,
+      label: 'Profile image',
+    });
+    if (!imgCheck.valid) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
   }
 
   const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
@@ -257,7 +261,11 @@ authRouter.post('/reset-password', authLimiter, (req, res) => {
   res.json({ message: 'Password updated successfully. Please sign in with your new password.' });
 });
 
-authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/change-password', requireAuth, authLimiter, (req: AuthedRequest, res) => {
+  if (req.user!.isDemo) {
+    res.status(403).json({ error: 'The shared demo account password cannot be changed.' });
+    return;
+  }
   const { currentPassword, newPassword } = req.body as {
     currentPassword?: string;
     newPassword?: string;
@@ -296,10 +304,23 @@ authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
   res.json({ message: 'Password updated successfully. Other signed-in sessions have been logged out.' });
 });
 
-authRouter.delete('/account', requireAuth, (req: AuthedRequest, res) => {
+authRouter.delete('/account', requireAuth, authLimiter, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
   if (req.user!.isDemo) {
     res.status(400).json({ error: 'The shared demo account cannot be deleted.' });
+    return;
+  }
+
+  const { currentPassword } = (req.body ?? {}) as { currentPassword?: string };
+  if (!currentPassword || typeof currentPassword !== 'string') {
+    res.status(400).json({ error: 'Please enter your current password to confirm account deletion.' });
+    return;
+  }
+  const userRow = db
+    .prepare('SELECT password_hash FROM users WHERE id = ?')
+    .get(userId) as { password_hash: string } | undefined;
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    res.status(403).json({ error: 'Current password is incorrect.' });
     return;
   }
 

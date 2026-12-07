@@ -21,6 +21,7 @@ import {
   type CategoryPoint,
   type MonthlyPoint,
 } from '../charts/FinancialCharts.tsx';
+import { PersonalProgressGraph } from './PersonalProgressGraph.tsx';
 import type { GroupSummary, PersonalSummaryPayload } from '../../types/index.ts';
 
 interface AnalyticsResponse {
@@ -72,8 +73,28 @@ function paceStatusBadge(status: NonNullable<PersonalSummaryPayload['spendingPac
   }
 }
 
+function readAnalyticsTabFromUrl(): AnalyticsTab {
+  if (typeof window === 'undefined') return 'group';
+  return new URLSearchParams(window.location.search).get('tab') === 'personal' ? 'personal' : 'group';
+}
+
 export const AnalyticsView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<AnalyticsTab>('group');
+  const [activeTab, setActiveTab] = useState<AnalyticsTab>(readAnalyticsTabFromUrl);
+
+  const selectTab = (tab: AnalyticsTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', tab);
+      window.history.replaceState({}, '', `${url.pathname}?${url.searchParams.toString()}`);
+    }
+  };
+
+  useEffect(() => {
+    const onPop = () => setActiveTab(readAnalyticsTabFromUrl());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   // Group analytics state (preserved intact)
   const [groups, setGroups] = useState<GroupSummary[]>([]);
@@ -223,7 +244,7 @@ export const AnalyticsView: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={activeTab === 'group'}
-          onClick={() => setActiveTab('group')}
+          onClick={() => selectTab('group')}
           className={`px-4 py-2 text-xs font-semibold rounded-md cursor-pointer ${
             activeTab === 'group' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
@@ -234,7 +255,7 @@ export const AnalyticsView: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={activeTab === 'personal'}
-          onClick={() => setActiveTab('personal')}
+          onClick={() => selectTab('personal')}
           className={`px-4 py-2 text-xs font-semibold rounded-md cursor-pointer ${
             activeTab === 'personal' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
@@ -557,6 +578,9 @@ export const AnalyticsView: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              {/* Dedicated Interactive Personal Financial Progress Graph (additive) */}
+              <PersonalProgressGraph />
 
               {/* Spending Pace Card */}
               {pData.spendingPace && (

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { db } from '../db.ts';
 import { loadUserById, requireAuth, type AuthedRequest } from '../middleware.ts';
 import { normalizePhone } from '../security.ts';
+import { validateSafeImageDataUrl } from '../imageValidation.ts';
 
 export const profileRouter = Router();
 
@@ -47,13 +48,16 @@ profileRouter.patch('/', requireAuth, (req: AuthedRequest, res) => {
     }
   }
 
-  if (avatarUrl && !avatarUrl.startsWith('data:image/') && !avatarUrl.startsWith('/')) {
-    res.status(400).json({ error: 'Invalid profile picture format.' });
-    return;
-  }
-  if (avatarUrl && avatarUrl.length > 1_400_000) {
-    res.status(400).json({ error: 'Profile picture exceeds maximum allowed size.' });
-    return;
+  if (avatarUrl) {
+    const imgCheck = validateSafeImageDataUrl(avatarUrl, {
+      maxLength: 1_400_000,
+      allowRelativePath: true,
+      label: 'Profile picture',
+    });
+    if (!imgCheck.valid) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
   }
 
   db.transaction(() => {

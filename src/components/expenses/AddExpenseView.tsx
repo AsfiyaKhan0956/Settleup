@@ -281,6 +281,7 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
       discountPaise: splitMethod === 'itemized' ? rupeesToPaise(discountStr || '0') : 0,
       expenseDate,
       receiptDataUrl,
+      clearReceipt: receiptDataUrl === null,
       participants: activeIds.map((uid) => ({
         userId: uid,
         exactPaise: rupeesToPaise(exactMap[uid] || '0'),
@@ -793,11 +794,23 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Receipt Attachment</label>
-                <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{receiptDataUrl ? 'Receipt attached (click to replace)' : 'Attach receipt photo'}</span>
-                  <input type="file" accept="image/*" onChange={handleReceiptUpload} className="sr-only" />
-                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{receiptDataUrl ? 'Receipt attached (replace)' : 'Attach receipt photo'}</span>
+                    <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleReceiptUpload} className="sr-only" />
+                  </label>
+                  {receiptDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setReceiptDataUrl(null)}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 border border-red-200 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove receipt</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

@@ -21,19 +21,65 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+export interface ApiRequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, headers, ...restOptions } = options;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiError('Request cancelled.', 0, 'ABORTED');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+
   let res: Response;
   try {
     res = await fetch(path, {
       credentials: 'include',
-      ...options,
+      ...restOptions,
+      signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
-        ...(options.headers ?? {}),
+        ...(headers ?? {}),
       },
     });
-  } catch {
-    throw new ApiError('Unable to reach SettleUp. Check your internet or server connection and try again.', 0);
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        'The request timed out. Please check your connection and try again.',
+        408,
+        'TIMEOUT',
+      );
+    }
+    if (externalSignal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new ApiError('Request cancelled.', 0, 'ABORTED');
+    }
+    throw new ApiError(
+      'Unable to reach SettleUp. Check your internet or server connection and try again.',
+      0,
+    );
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -57,12 +103,31 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   return data as T;
 }
 
-export async function downloadAuthenticatedCsv(url: string, filename: string): Promise<void> {
+export async function downloadAuthenticatedCsv(
+  url: string,
+  filename: string,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<void> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+
   let res: Response;
   try {
-    res = await fetch(url, { credentials: 'include' });
+    res = await fetch(url, { credentials: 'include', signal: controller.signal });
   } catch {
+    if (timedOut) {
+      throw new Error('The CSV export timed out. Please check your connection and try again.');
+    }
     throw new Error('Unable to reach SettleUp to export this report. Check your connection and try again.');
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
   }
   if (!res.ok) {
     throw new Error(res.status === 401 ? 'Your session has expired. Sign in again to export this report.' : `Unable to export CSV report (${res.status}).`);

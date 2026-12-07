@@ -2,6 +2,7 @@
 import type { CloudflareEnv } from "./db.ts";
 import { dbAll, dbFirst, dbRun } from "./db.ts";
 import { hashToken, readSessionToken } from "./security.ts";
+import { isValidUpiVpa } from "../server/imageValidation.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -359,15 +360,28 @@ async function createUpiQr(
 
   if (!receiver) return json({ error: "Recipient not found." }, 404);
 
-  const upiVpa = receiver.upi_id ||
-    `${receiver.full_name.toLowerCase().replace(/[^a-z0-9]/g, "")}@upi`;
-
+  const configuredUpi = String(receiver.upi_id ?? "").trim();
   const amountRupees = (amount / 100).toFixed(2);
   const reference = `SU-${groupId}-${Date.now().toString().slice(-6)}`;
+
+  if (!isValidUpiVpa(configuredUpi)) {
+    return json({
+      upiUri: null,
+      upiVpa: null,
+      hasConfiguredUpi: false,
+      receiverName: receiver.full_name,
+      amountPaise: amount,
+      amountRupees,
+      paymentReference: reference,
+      qrDataUrl: null,
+      message: `${receiver.full_name} has not added a valid UPI ID in their profile yet. Payment QR generation is disabled until a valid UPI ID is saved.`
+    });
+  }
+
   const note = (body.note || `SettleUp ${reference}`).slice(0, 50);
 
   const upiUri =
-    `upi://pay?pa=${encodeURIComponent(upiVpa)}` +
+    `upi://pay?pa=${encodeURIComponent(configuredUpi)}` +
     `&pn=${encodeURIComponent(receiver.full_name)}` +
     `&am=${amountRupees}&cu=INR` +
     `&tn=${encodeURIComponent(note)}` +
@@ -377,8 +391,8 @@ async function createUpiQr(
   // will be connected separately for the Cloudflare environment.
   return json({
     upiUri,
-    upiVpa,
-    hasConfiguredUpi: Boolean(receiver.upi_id),
+    upiVpa: configuredUpi,
+    hasConfiguredUpi: true,
     receiverName: receiver.full_name,
     amountPaise: amount,
     amountRupees,
@@ -525,8 +539,9 @@ async function createSettlement(
 async function confirmSettlement(
   env: Env,
   settlementId: number,
-  userId: number
+  actor: User
 ): Promise<Response> {
+  const userId = actor.id;
   const settlement = await dbFirst<any>(
     env.DB,
     "SELECT * FROM settlements WHERE id = ?",
@@ -543,13 +558,19 @@ async function confirmSettlement(
     userId
   );
 
-  if (
-    !groupMembership ||
-    (settlement.receiver_user_id !== userId &&
-      groupMembership.role !== "admin")
-  ) {
+  if (!groupMembership) {
+    return json({ error: "You do not belong to this group." }, 403);
+  }
+
+  if (settlement.payer_user_id === userId) {
     return json({
-      error: "Only the payment recipient or a group admin can confirm receipt of this settlement."
+      error: "The payer cannot confirm receipt of their own payment. Only the payment recipient may confirm receipt."
+    }, 403);
+  }
+
+  if (settlement.receiver_user_id !== userId) {
+    return json({
+      error: "Only the payment recipient can confirm receipt of this settlement."
     }, 403);
   }
 
@@ -563,11 +584,7 @@ async function confirmSettlement(
     [settlement.payer_user_id]
   );
 
-  const receiver = await dbFirst<any>(
-    env.DB,
-    "SELECT full_name FROM users WHERE id = ?",
-    [settlement.receiver_user_id]
-  );
+  const actorName = actor.fullName || "Recipient";
 
   await env.DB.batch([
     env.DB.prepare(
@@ -584,7 +601,7 @@ async function confirmSettlement(
       settlement.group_id,
       userId,
       settlementId,
-      `${receiver?.full_name ?? "Recipient"} confirmed ${formatINR(settlement.amount_paise)} settlement from ${payer?.full_name ?? "payer"}`
+      `${actorName} confirmed receipt of ${formatINR(settlement.amount_paise)} settlement from ${payer?.full_name ?? "payer"}`
     ),
 
     env.DB.prepare(
@@ -594,7 +611,7 @@ async function confirmSettlement(
     ).bind(
       settlement.payer_user_id,
       settlement.group_id,
-      `${receiver?.full_name ?? "Recipient"} confirmed receipt of ${formatINR(settlement.amount_paise)}.`
+      `${actorName} confirmed receipt of ${formatINR(settlement.amount_paise)}.`
     )
   ]);
 
@@ -634,14 +651,11 @@ export async function handleBalances(
     const match = path.match(/^\/api\/balances\/settlements\/(\d+)\/confirm$/);
 
     if (match && request.method === "POST") {
-      return await confirmSettlement(env, Number(match[1]), user.id);
+      return await confirmSettlement(env, Number(match[1]), user);
     }
 
     return json({ error: "Route not found." }, 404);
-  } catch (error) {
-    return json({
-      error: "An error occurred while processing balances.",
-      details: error instanceof Error ? error.message : "Unknown error"
-    }, 500);
+  } catch {
+    return json({ error: "An error occurred while processing balances." }, 500);
   }
 }

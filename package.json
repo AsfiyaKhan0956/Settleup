@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/financial.test.ts tests/trip-ledger.test.ts tests/csv-date.test.ts tests/db-safety.test.ts tests/cloudflare-invitations.test.ts tests/cloudflare-migrations.test.ts tests/personal-assistant.test.ts"
+    "test": "tsx --test tests/financial.test.ts tests/trip-ledger.test.ts tests/csv-date.test.ts tests/db-safety.test.ts tests/cloudflare-invitations.test.ts tests/cloudflare-migrations.test.ts tests/personal-assistant.test.ts tests/personal-progress.test.ts tests/assistant-conversation.test.ts tests/round2-fixes.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

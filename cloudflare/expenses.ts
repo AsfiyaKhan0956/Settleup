@@ -9,6 +9,7 @@ import {
   type SplitMethod,
   type SplitParticipantInput,
 } from "../server/math.ts";
+import { validateSafeImageDataUrl } from "../server/imageValidation.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -238,7 +239,8 @@ async function getExpense(
     expense,
     splits,
     items,
-    canEdit: true,
+    canEdit: membership.role === "admin" ||
+      expense.created_by_user_id === userId,
     canDelete: membership.role === "admin" ||
       expense.created_by_user_id === userId
   });
@@ -265,9 +267,9 @@ async function writeExpense(
     if (!existing) return json({ error: "Expense not found." }, 404);
 
     const membership = await getMembership(env, existing.group_id, user.id);
-    if (!membership) {
+    if (!membership || (membership.role !== "admin" && existing.created_by_user_id !== user.id)) {
       return json({
-        error: "Only registered members of this group can edit its expenses."
+        error: "Only the expense creator or a group admin can edit this expense."
       }, 403);
     }
   }
@@ -308,10 +310,18 @@ async function writeExpense(
     }, 400);
   }
 
-  if (body.receiptDataUrl && body.receiptDataUrl.length > 2_000_000) {
-    return json({
-      error: "Receipt attachment is too large (max ~1.5 MB)."
-    }, 400);
+  const wantsClearReceipt =
+    Boolean((body as { clearReceipt?: boolean }).clearReceipt) ||
+    body.receiptDataUrl === null ||
+    body.receiptDataUrl === "";
+  if (!wantsClearReceipt && body.receiptDataUrl !== undefined) {
+    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
+      maxLength: 2_000_000,
+      label: "Receipt attachment"
+    });
+    if (!imgCheck.valid) {
+      return json({ error: imgCheck.error }, 400);
+    }
   }
 
   let computed: any;
@@ -344,7 +354,7 @@ async function writeExpense(
            category = ?, split_method = ?, subtotal_paise = ?,
            tax_paise = ?, tip_paise = ?, discount_paise = ?,
            total_paise = ?, expense_date = ?,
-           receipt_data_url = COALESCE(?, receipt_data_url),
+           receipt_data_url = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, receipt_data_url) END,
            updated_at = datetime('now')
        WHERE id = ?`,
       [
@@ -352,7 +362,7 @@ async function writeExpense(
         (body.notes ?? "").trim(), body.category || "Food",
         body.splitMethod, computed.subtotalPaise, computed.taxPaise,
         computed.tipPaise, computed.discountPaise, computed.totalPaise,
-        expenseDate, body.receiptDataUrl ?? null, expenseId
+        expenseDate, wantsClearReceipt ? 1 : 0, wantsClearReceipt ? null : body.receiptDataUrl ?? null, expenseId
       ]
     );
 

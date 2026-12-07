@@ -9,6 +9,7 @@ import {
   type SplitMethod,
   type SplitParticipantInput,
 } from '../math.ts';
+import { validateSafeImageDataUrl } from '../imageValidation.ts';
 
 export const expensesRouter = Router();
 
@@ -173,7 +174,7 @@ expensesRouter.get('/:id', requireAuth, (req: AuthedRequest, res) => {
     expense,
     splits,
     items,
-    canEdit: true,
+    canEdit: membership.role === 'admin' || expense.created_by_user_id === userId,
     canDelete: membership.role === 'admin' || expense.created_by_user_id === userId,
   });
 });
@@ -192,6 +193,7 @@ interface ExpenseWritePayload {
   discountPaise?: number;
   expenseDate: string;
   receiptDataUrl?: string | null;
+  clearReceipt?: boolean;
   participants: SplitParticipantInput[];
   items?: ExpenseItemInput[];
 }
@@ -249,9 +251,15 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  if (body.receiptDataUrl && body.receiptDataUrl.length > 2_000_000) {
-    res.status(400).json({ error: 'Receipt attachment is too large (max ~1.5 MB).' });
-    return;
+  if (body.receiptDataUrl !== undefined && body.receiptDataUrl !== null && body.receiptDataUrl !== '') {
+    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
+      maxLength: 2_000_000,
+      label: 'Receipt attachment',
+    });
+    if (!imgCheck.valid) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
   }
 
   let computed;
@@ -371,8 +379,8 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const membership = getMembership(existing.group_id, userId);
-  if (!membership) {
-    res.status(403).json({ error: 'Only registered members of this group can edit its expenses.' });
+  if (!membership || (membership.role !== 'admin' && existing.created_by_user_id !== userId)) {
+    res.status(403).json({ error: 'Only the expense creator or a group admin can edit this expense.' });
     return;
   }
 
@@ -386,9 +394,16 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'Payer and all split participants must belong to this group.' });
     return;
   }
-  if (body.receiptDataUrl && body.receiptDataUrl.length > 2_000_000) {
-    res.status(400).json({ error: 'Receipt attachment is too large (max ~1.5 MB).' });
-    return;
+  const wantsClearReceipt = body.clearReceipt === true || body.receiptDataUrl === null || body.receiptDataUrl === '';
+  if (!wantsClearReceipt && body.receiptDataUrl !== undefined) {
+    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
+      maxLength: 2_000_000,
+      label: 'Receipt attachment',
+    });
+    if (!imgCheck.valid) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
   }
 
   const title = (body.title ?? '').trim();
@@ -423,7 +438,9 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
       UPDATE expenses
       SET paid_by_user_id = ?, title = ?, description = ?, notes = ?, category = ?,
           split_method = ?, subtotal_paise = ?, tax_paise = ?, tip_paise = ?, discount_paise = ?,
-          total_paise = ?, expense_date = ?, receipt_data_url = COALESCE(?, receipt_data_url), updated_at = datetime('now')
+          total_paise = ?, expense_date = ?,
+          receipt_data_url = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, receipt_data_url) END,
+          updated_at = datetime('now')
       WHERE id = ?
     `).run(
       Number(body.paidByUserId),
@@ -438,7 +455,8 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
       computed.discountPaise,
       computed.totalPaise,
       expenseDate,
-      body.receiptDataUrl ?? null,
+      wantsClearReceipt ? 1 : 0,
+      wantsClearReceipt ? null : body.receiptDataUrl ?? null,
       expenseId
     );
 

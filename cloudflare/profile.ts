@@ -2,6 +2,7 @@
 import type { CloudflareEnv } from "./db.ts";
 import { dbFirst, dbRun } from "./db.ts";
 import { hashToken, readSessionToken, normalizePhone } from "./security.ts";
+import { validateSafeImageDataUrl } from "../server/imageValidation.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -118,15 +119,15 @@ export async function handleProfile(
       }
     }
 
-    if (avatarUrl && !avatarUrl.startsWith("data:image/") &&
-        !avatarUrl.startsWith("/")) {
-      return json({ error: "Invalid profile picture format." }, 400);
-    }
-
-    if (avatarUrl && avatarUrl.length > 1_400_000) {
-      return json({
-        error: "Profile picture exceeds maximum allowed size."
-      }, 400);
+    if (avatarUrl) {
+      const imgCheck = validateSafeImageDataUrl(avatarUrl, {
+        maxLength: 1_400_000,
+        allowRelativePath: true,
+        label: "Profile picture"
+      });
+      if (!imgCheck.valid) {
+        return json({ error: imgCheck.error }, 400);
+      }
     }
 
     if (upiId !== undefined && upiId !== null &&
@@ -217,10 +218,7 @@ export async function handleProfile(
     }
 
     return json({ user: await loadUser(env, userId) });
-  } catch (error) {
-    return json({
-      error: "Unable to update profile.",
-      details: error instanceof Error ? error.message : "Unknown error"
-    }, 500);
+  } catch {
+    return json({ error: "Unable to update profile." }, 500);
   }
 }
