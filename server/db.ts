@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { assertDatabaseFileState } from './dbSafety.ts';
 import { hashPassword, generateOpaqueToken } from './security.ts';
@@ -469,9 +470,74 @@ export function initializeDatabase(): void {
   `);
 
   applyIncrementalMigrations();
-  db.prepare('INSERT OR IGNORE INTO schema_migrations (version) VALUES (1), (2), (3), (4)').run();
-  if (process.env.SEED_DEMO_DATA !== 'false') {
-    ensureDemoWorkspaceSeeded();
+  const financeMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0006_group_financial_participants.sql'), 'utf8');
+  db.exec(financeMigration);
+  const financeBackfillMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0007_group_finance_backfill_runs.sql'), 'utf8');
+  db.exec(financeBackfillMigration);
+  const financeWriteControlMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0008_financial_write_control.sql'), 'utf8');
+  db.exec(financeWriteControlMigration);
+  const financeWriterLeaseMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0009_group_finance_writer_leases.sql'), 'utf8');
+  db.exec(financeWriterLeaseMigration);
+  db.prepare('INSERT OR IGNORE INTO schema_migrations (version) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9)').run();
+  const atomicOpsApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=10').get();
+  if (!atomicOpsApplied) {
+    const atomicOpsMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0010_atomic_financial_operations.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(atomicOpsMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (10)').run();
+    }).immediate();
+  }
+  const expenseVersionsApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=11').get();
+  if (!expenseVersionsApplied) {
+    const expenseVersionsMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0011_canonical_expense_versions.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(expenseVersionsMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (11)').run();
+    }).immediate();
+  }
+  const settlementUpiSnapshotApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=12').get();
+  if (!settlementUpiSnapshotApplied) {
+    const settlementUpiSnapshotMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0012_canonical_settlement_upi_snapshot.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(settlementUpiSnapshotMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (12)').run();
+    }).immediate();
+  }
+  const legacySettlementKeysApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=13').get();
+  if (!legacySettlementKeysApplied) {
+    const legacySettlementKeysMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0013_legacy_settlement_idempotency.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(legacySettlementKeysMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (13)').run();
+    }).immediate();
+  }
+  const legacyExpenseRevisionsApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=14').get();
+  if (!legacyExpenseRevisionsApplied) {
+    const legacyExpenseRevisionsMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0014_legacy_expense_revisions.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(legacyExpenseRevisionsMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (14)').run();
+    }).immediate();
+  }
+  const backfillFencingApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=15').get();
+  if (!backfillFencingApplied) {
+    const backfillFencingMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0015_backfill_fencing_and_recovery_audit.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(backfillFencingMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (15)').run();
+    }).immediate();
+  }
+  const immutableExpenseRevisionsApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version=16').get();
+  if (!immutableExpenseRevisionsApplied) {
+    const immutableExpenseRevisionsMigration = readFileSync(path.resolve(process.cwd(), 'migrations/0016_immutable_legacy_expense_revisions.sql'), 'utf8');
+    db.transaction(() => {
+      db.exec(immutableExpenseRevisionsMigration);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (16)').run();
+    }).immediate();
+  }
+  if (process.env.SEED_DEMO_DATA === 'true') {
+    seedDemoWorkspaceIfNeeded();
+    seedDemoPersonalAndTripData();
   }
 }
 
@@ -479,7 +545,6 @@ export function ensureDemoWorkspaceSeeded(): void {
   seedDemoWorkspaceIfNeeded();
   seedDemoPersonalAndTripData();
 }
-
 function applyIncrementalMigrations(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS guest_members (
@@ -588,6 +653,44 @@ function applyIncrementalMigrations(): void {
     })();
     db.pragma('foreign_keys = ON');
   }
+
+  const expenseItemCols = db.prepare('PRAGMA table_info(expense_items)').all() as Array<{ name: string }>;
+  if (!expenseItemCols.some((column) => column.name === 'category')) {
+    db.exec("ALTER TABLE expense_items ADD COLUMN category TEXT NOT NULL DEFAULT 'Other';");
+  }
+  const tripItemCols = db.prepare('PRAGMA table_info(trip_ledger_items)').all() as Array<{ name: string }>;
+  if (!tripItemCols.some((column) => column.name === 'category')) {
+    db.exec("ALTER TABLE trip_ledger_items ADD COLUMN category TEXT NOT NULL DEFAULT 'Other';");
+  }
+  if (!tripItemCols.some((column) => column.name === 'paid_by_participant_id')) {
+    db.exec('ALTER TABLE trip_ledger_items ADD COLUMN paid_by_participant_id INTEGER REFERENCES trip_ledger_participants(id) ON DELETE RESTRICT;');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS expense_item_payers (
+      item_id INTEGER PRIMARY KEY,
+      paid_by_user_id INTEGER NOT NULL,
+      FOREIGN KEY (item_id) REFERENCES expense_items(id) ON DELETE CASCADE,
+      FOREIGN KEY (paid_by_user_id) REFERENCES users(id) ON DELETE RESTRICT
+    );
+    CREATE INDEX IF NOT EXISTS idx_expense_item_payers_user ON expense_item_payers(paid_by_user_id, item_id);
+    CREATE TABLE IF NOT EXISTS invitation_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      invitation_id INTEGER NOT NULL,
+      group_id INTEGER NOT NULL,
+      actor_user_id INTEGER,
+      guest_member_id INTEGER,
+      event_type TEXT NOT NULL CHECK (event_type IN ('link_generated','whatsapp_share_initiated','accepted','member_joined')),
+      event_key TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (invitation_id) REFERENCES invitations(id) ON DELETE CASCADE,
+      FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
+      FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (guest_member_id) REFERENCES guest_members(id) ON DELETE SET NULL,
+      CHECK (actor_user_id IS NOT NULL OR guest_member_id IS NOT NULL)
+    );
+    CREATE INDEX IF NOT EXISTS idx_invitation_events_group_time ON invitation_events(group_id, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_invitation_events_invitation_type ON invitation_events(invitation_id, event_type, created_at);
+  `);
 }
 
 /**
@@ -928,3 +1031,4 @@ function seedDemoWorkspaceIfNeeded(): void {
 
   insertSeed();
 }
+

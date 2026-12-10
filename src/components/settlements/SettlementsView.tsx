@@ -1,17 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Check, Copy, Loader2, QrCode, X } from 'lucide-react';
+import QRCode from 'qrcode';
 import { apiRequest } from '../../services/api.ts';
 import { formatINR, rupeesToPaise } from '../../utils/currency.ts';
 import type { AuthUser, GroupSummary, MemberNetBalance, SettlementRecord, SimplifiedTransfer } from '../../types/index.ts';
+import type { FinanceParticipantRef } from '../../../shared/paise.ts';
+import { clearPersistentIdempotencyKey, persistentIdempotencyKey } from '../../utils/idempotency.ts';
+
+type SettlementParticipantOption = { key: string; ref: FinanceParticipantRef; name: string; userId: number | null };
 
 export interface ActivePayTarget {
   groupId: number;
   groupName: string;
-  payerUserId: number;
+  payerUserId: number | null;
   payerName: string;
-  receiverUserId: number;
+  receiverUserId: number | null;
   receiverName: string;
   amountPaise: number;
+  payer?: SimplifiedTransfer['payer'];
+  receiver?: SimplifiedTransfer['receiver'];
+  canonical?: boolean;
 }
 
 export const UpiQrPaymentModal: React.FC<{
@@ -22,19 +30,20 @@ export const UpiQrPaymentModal: React.FC<{
   onToast: (msg: string, tone?: 'success' | 'error') => void;
 }> = ({ target, currentUser, onClose, onRecorded, onToast }) => {
   const [qrData, setQrData] = useState<{
-    upiUri: string | null;
-    upiVpa: string | null;
+    upiUri: string;
+    upiVpa: string;
     hasConfiguredUpi: boolean;
     paymentReference: string;
-    qrDataUrl: string | null;
+    qrDataUrl: string;
     amountRupees: string;
-    message?: string;
   } | null>(null);
   const [amountStr, setAmountStr] = useState((target.amountPaise / 100).toFixed(2));
   const [paymentMethod, setPaymentMethod] = useState('UPI');
   const [referenceCode, setReferenceCode] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [settlementIdempotencyKey, setSettlementIdempotencyKey] = useState(() => crypto.randomUUID());
+  const [canonicalPayment, setCanonicalPayment] = useState<{settlementId:number;upiUri:string;upiVpa:string|null;paymentReference:string;qrDataUrl:string;status:string}|null>(null);
 
   const loadQr = (paise: number) => {
     if (paise <= 0) return;
@@ -46,17 +55,13 @@ export const UpiQrPaymentModal: React.FC<{
         amountPaise: paise,
         note: `SettleUp ${target.groupName}`,
       }),
-    })
-      .then((res) => {
-        setQrData(res);
-      })
-      .catch(() => {
-        setQrData(null);
-      });
+    }).then((res) => {
+      setQrData(res);
+    });
   };
 
   useEffect(() => {
-    loadQr(target.amountPaise);
+    if (!target.canonical && target.receiverUserId !== null) loadQr(target.amountPaise);
   }, [target]);
 
   const handleRecord = async (e: React.FormEvent) => {
@@ -68,6 +73,21 @@ export const UpiQrPaymentModal: React.FC<{
     }
     setSubmitting(true);
     try {
+      if (target.canonical) {
+        if (!target.payer || !target.receiver) throw new Error('Typed payer and recipient identities are required.');
+        const createKeyScope=`canonical-settlement-create:${target.groupId}:${target.payer.kind==='member'?`m${target.payer.userId}`:`g${target.payer.guestMemberId}`}:${target.receiver.kind==='member'?`m${target.receiver.userId}`:`g${target.receiver.guestMemberId}`}:${paise}:${encodeURIComponent(notes.trim())}`;
+        const createKey=persistentIdempotencyKey(createKeyScope);
+        const result = await apiRequest<{settlementId:number;status:string;upiUri:string;recipientUpiId:string|null;paymentReference:string}> (
+          `/api/group-finance/groups/${target.groupId}/settlements`,
+          {method:'POST',body:JSON.stringify({payer:target.payer,receiver:target.receiver,amountPaise:paise,paymentMethod:'UPI',notes:notes.trim(),idempotencyKey:createKey})}
+        );
+        const qrDataUrl = result.upiUri ? await QRCode.toDataURL(result.upiUri,{width:280,margin:1}) : '';
+        clearPersistentIdempotencyKey(createKeyScope);
+        setCanonicalPayment({settlementId:result.settlementId,upiUri:result.upiUri,upiVpa:result.recipientUpiId,paymentReference:result.paymentReference,qrDataUrl,status:result.status});
+        onToast('Payment request created. It remains pending until payment is reported and receipt is authorized.', 'success');
+        onRecorded();
+        return;
+      }
       const res = await apiRequest<{ status: string }>('/api/balances/settlements', {
         method: 'POST',
         body: JSON.stringify({
@@ -79,6 +99,7 @@ export const UpiQrPaymentModal: React.FC<{
           referenceCode: referenceCode.trim() || qrData?.paymentReference || '',
           upiUri: qrData?.upiUri || '',
           notes: notes.trim(),
+          idempotencyKey: settlementIdempotencyKey,
         }),
       });
       onToast(
@@ -88,12 +109,29 @@ export const UpiQrPaymentModal: React.FC<{
         'success'
       );
       onRecorded();
+      setSettlementIdempotencyKey(crypto.randomUUID());
       onClose();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to record settlement.', 'error');
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleReportCanonicalPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canonicalPayment || !referenceCode.trim()) { onToast('Enter the UTR or payment reference to report payment.', 'error'); return; }
+    setSubmitting(true);
+    try {
+      await apiRequest(`/api/group-finance/settlements/${canonicalPayment.settlementId}/report`, {
+        method:'POST', body:JSON.stringify({paymentReference:referenceCode.trim(),idempotencyKey:persistentIdempotencyKey(`canonical-settlement-report:${canonicalPayment.settlementId}`)}),
+      });
+      clearPersistentIdempotencyKey(`canonical-settlement-report:${canonicalPayment.settlementId}`);
+      setCanonicalPayment({...canonicalPayment,status:'recorded'});
+      onToast('Payment report saved. The balance will change after authorized receipt confirmation.', 'success');
+      onRecorded();
+    } catch (err) { onToast(err instanceof Error ? err.message : 'Unable to report payment.', 'error'); }
+    finally { setSubmitting(false); }
   };
 
   const isReceiver = currentUser.id === target.receiverUserId;
@@ -119,59 +157,61 @@ export const UpiQrPaymentModal: React.FC<{
         </div>
 
         {/* UPI QR Display */}
-        {qrData && (
-          qrData.hasConfiguredUpi && qrData.qrDataUrl && qrData.upiVpa ? (
-            <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 flex flex-col sm:flex-row items-center gap-4">
-              <img
-                src={qrData.qrDataUrl}
-                alt="UPI payment QR code"
-                className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1.5 shrink-0"
-              />
-              <div className="space-y-2 text-xs text-slate-600 flex-1 min-w-0">
-                <p className="font-semibold text-slate-900 text-sm">Scan in GPay, PhonePe, or Paytm</p>
-                <p>
-                  Recipient UPI: <span className="font-mono-num font-semibold text-slate-900">{qrData.upiVpa}</span>
-                </p>
-                <p>
-                  Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!qrData.upiVpa) return;
-                    navigator.clipboard.writeText(qrData.upiVpa);
-                    onToast('UPI ID copied.', 'success');
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded text-slate-700 font-medium cursor-pointer"
-                >
-                  <Copy className="w-3 h-3" /> Copy UPI ID
-                </button>
-              </div>
+        {target.canonical && canonicalPayment && (
+          <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 flex flex-col sm:flex-row items-center gap-4">
+            {canonicalPayment.qrDataUrl && <img src={canonicalPayment.qrDataUrl} alt="Direct recipient UPI payment QR code" className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1.5 shrink-0" />}
+            <div className="space-y-2 text-xs text-slate-600 flex-1 min-w-0">
+              <p className="font-semibold text-slate-900 text-sm">Direct payment to {target.receiverName}</p>
+              <p>Recipient UPI: <span className="font-mono-num font-semibold text-slate-900">{canonicalPayment.upiVpa || 'No UPI ID configured'}</span></p>
+              <p>Reference: <span className="font-mono-num text-slate-800">{canonicalPayment.paymentReference}</span></p>
+              {canonicalPayment.upiUri && <a href={canonicalPayment.upiUri} className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#065F46] text-white rounded font-medium">Open UPI app</a>}
             </div>
-          ) : (
-            <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 space-y-1.5 text-xs text-slate-600">
-              <p className="font-semibold text-slate-900 text-sm flex items-center gap-1.5">
-                <QrCode className="w-4 h-4 text-slate-400" />
-                <span>UPI QR unavailable</span>
+          </div>
+        )}
+        {!target.canonical && qrData && (
+          <div className="border border-slate-200 rounded-xl bg-[#F8FAFC] p-4 flex flex-col sm:flex-row items-center gap-4">
+            <img
+              src={qrData.qrDataUrl}
+              alt="UPI payment QR code"
+              className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1.5 shrink-0"
+            />
+            <div className="space-y-2 text-xs text-slate-600 flex-1 min-w-0">
+              <p className="font-semibold text-slate-900 text-sm">Scan in GPay, PhonePe, or Paytm</p>
+              <p>
+                Recipient UPI: <span className="font-mono-num font-semibold text-slate-900">{qrData.upiVpa}</span>
+                {!qrData.hasConfiguredUpi && ' (placeholder — update in Profile)'}
               </p>
               <p>
-                {qrData.message ||
-                  `${target.receiverName} has not added a valid UPI ID in their Profile yet. Ask them to add one to generate a scannable QR, or record a cash/bank transfer below.`}
+                Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
               </p>
-              {qrData.paymentReference && (
-                <p>
-                  Suggested Ref: <span className="font-mono-num text-slate-800">{qrData.paymentReference}</span>
-                </p>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(qrData.upiVpa);
+                  onToast('UPI ID copied.', 'success');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded text-slate-700 font-medium cursor-pointer"
+              >
+                <Copy className="w-3 h-3" /> Copy UPI ID
+              </button>
             </div>
-          )
+          </div>
         )}
 
         <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
           Note: Scanning a UPI QR does not automatically verify bank settlement. Submit your UTR/reference below—balances clear once {target.receiverName} confirms receipt.
         </div>
 
-        <form onSubmit={handleRecord} className="space-y-4">
+        {target.canonical && canonicalPayment ? <form onSubmit={handleReportCanonicalPayment} className="space-y-4">
+          <p className="text-sm text-slate-700">Status: <strong>{canonicalPayment.status === 'recorded' ? 'Payment reported — awaiting recipient confirmation' : 'Pending payment'}</strong></p>
+          {canonicalPayment.status === 'pending' && <>
+            <label className="block text-xs font-medium text-slate-700">UTR / transaction reference
+              <input value={referenceCode} onChange={event=>setReferenceCode(event.target.value)} required maxLength={160} className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+            </label>
+            <button type="submit" disabled={submitting} className="px-4 py-2 text-sm font-semibold text-white bg-[#065F46] rounded-lg">I sent payment — report it</button>
+          </>}
+          <button type="button" onClick={()=>{onRecorded();onClose();}} className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-lg">Done</button>
+        </form> : <form onSubmit={handleRecord} className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Amount (₹ INR)</label>
@@ -244,7 +284,7 @@ export const UpiQrPaymentModal: React.FC<{
               <span>{isReceiver ? 'Confirm Payment Received' : 'Record Payment'}</span>
             </button>
           </div>
-        </form>
+      </form>}
       </div>
     </div>
   );
@@ -260,12 +300,16 @@ export const SettlementsView: React.FC<{
   const [settlements, setSettlements] = useState<SettlementRecord[]>([]);
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [groupMembers, setGroupMembers] = useState<MemberNetBalance[]>([]);
+  const [manualParticipants, setManualParticipants] = useState<SettlementParticipantOption[]>([]);
+  const [manualCanonical, setManualCanonical] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Manual entry form
   const [manualGroupId, setManualGroupId] = useState<number | ''>('');
   const [manualPayerId, setManualPayerId] = useState<number | ''>('');
   const [manualReceiverId, setManualReceiverId] = useState<number | ''>('');
+  const [manualPayerKey, setManualPayerKey] = useState('');
+  const [manualReceiverKey, setManualReceiverKey] = useState('');
   const [manualAmountStr, setManualAmountStr] = useState('');
 
   const loadData = () => {
@@ -294,19 +338,45 @@ export const SettlementsView: React.FC<{
 
   useEffect(() => {
     if (!manualGroupId) return;
-    apiRequest<{ members: MemberNetBalance[] }>(`/api/groups/${manualGroupId}`).then((res) => {
+    apiRequest<{ members: Array<{userId:number|null;guestMemberId:number|null;kind:string;fullName:string}> }>(`/api/group-finance/groups/${manualGroupId}/summary`).then((res) => {
+      setManualCanonical(true);
+      const options = res.members.map((m) => ({
+        key: m.kind === 'guest' ? `guest:${m.guestMemberId}` : `member:${m.userId}`,
+        ref: m.kind === 'guest' ? {kind:'guest' as const,guestMemberId:Number(m.guestMemberId)} : {kind:'member' as const,userId:Number(m.userId)},
+        name: m.fullName,
+        userId: m.userId,
+      }));
+      setManualParticipants(options);
+      setManualPayerKey(options.find(p=>p.userId===currentUser.id)?.key ?? options[0]?.key ?? '');
+      setManualReceiverKey(options.find(p=>p.userId!==currentUser.id)?.key ?? options[1]?.key ?? '');
+    }).catch(() => apiRequest<{ members: MemberNetBalance[] }>(`/api/groups/${manualGroupId}`).then((res) => {
+      setManualCanonical(false);
       setGroupMembers(res.members);
+      const options=res.members.map(m=>({key:`member:${m.userId}`,ref:{kind:'member' as const,userId:m.userId},name:m.fullName,userId:m.userId}));
+      setManualParticipants(options);
+      setManualPayerKey(options.find(p=>p.userId===currentUser.id)?.key??options[0]?.key??'');
+      setManualReceiverKey(options.find(p=>p.userId!==currentUser.id)?.key??options[1]?.key??'');
       if (res.members.length >= 2) {
         setManualPayerId(currentUser.id);
         const other = res.members.find((m) => m.userId !== currentUser.id);
         setManualReceiverId(other?.userId ?? res.members[0].userId);
       }
-    });
+    }));
   }, [manualGroupId]);
 
-  const handleConfirm = async (id: number) => {
+  const handleConfirm = async (settlement: SettlementRecord) => {
     try {
-      await apiRequest(`/api/balances/settlements/${id}/confirm`, { method: 'POST' });
+      if (settlement.canonical) {
+        const guestToGuest = settlement.payer_guest_member_id != null && settlement.receiver_guest_member_id != null;
+        const evidenceReference = guestToGuest ? window.prompt('Enter the supporting evidence reference reviewed by you as group admin:')?.trim() ?? '' : '';
+        if (guestToGuest && !evidenceReference) return;
+        await apiRequest(`/api/group-finance/settlements/${settlement.canonicalId ?? settlement.id}/confirm`, {
+          method:'POST',body:JSON.stringify({idempotencyKey:persistentIdempotencyKey(`canonical-settlement-confirm:${settlement.canonicalId??settlement.id}`),...(evidenceReference?{evidenceReference}:{})}),
+        });
+        clearPersistentIdempotencyKey(`canonical-settlement-confirm:${settlement.canonicalId??settlement.id}`);
+      } else {
+        await apiRequest(`/api/balances/settlements/${settlement.id}/confirm`, { method: 'POST' });
+      }
       onToast('Settlement confirmed! Group balances updated.', 'success');
       loadData();
     } catch (err) {
@@ -314,28 +384,43 @@ export const SettlementsView: React.FC<{
     }
   };
 
+  const handleReportExisting = async (settlement: SettlementRecord) => {
+    const paymentReference=window.prompt('Enter the UTR or transaction reference for the payment you made:')?.trim();
+    if(!paymentReference)return;
+    try{
+      await apiRequest(`/api/group-finance/settlements/${settlement.canonicalId??settlement.id}/report`,{
+        method:'POST',body:JSON.stringify({paymentReference,idempotencyKey:persistentIdempotencyKey(`canonical-settlement-report:${settlement.canonicalId??settlement.id}`)}),
+      });
+      clearPersistentIdempotencyKey(`canonical-settlement-report:${settlement.canonicalId??settlement.id}`);
+      onToast('Payment reported. The outstanding balance changes only after receipt is confirmed.','success');
+      loadData();
+    }catch(err){onToast(err instanceof Error?err.message:'Unable to report payment.','error');}
+  };
+
   const handleLaunchManualQr = (e: React.FormEvent) => {
     e.preventDefault();
     const paise = rupeesToPaise(manualAmountStr);
-    if (!manualGroupId || !manualPayerId || !manualReceiverId || paise <= 0) {
+    if (!manualGroupId || !manualPayerKey || !manualReceiverKey || paise <= 0) {
       onToast('Select group, payer, receiver, and an amount > ₹0.', 'error');
       return;
     }
-    if (manualPayerId === manualReceiverId) {
+    if (manualPayerKey === manualReceiverKey) {
       onToast('Payer and receiver must be different people.', 'error');
       return;
     }
     const g = groups.find((x) => x.id === Number(manualGroupId));
-    const payer = groupMembers.find((m) => m.userId === Number(manualPayerId));
-    const receiver = groupMembers.find((m) => m.userId === Number(manualReceiverId));
+    const payer = manualParticipants.find((m) => m.key === manualPayerKey);
+    const receiver = manualParticipants.find((m) => m.key === manualReceiverKey);
+    if(!payer||!receiver)return;
     onOpenPayQr({
       groupId: Number(manualGroupId),
       groupName: g?.name || 'Group',
-      payerUserId: Number(manualPayerId),
-      payerName: payer?.fullName || 'Payer',
-      receiverUserId: Number(manualReceiverId),
-      receiverName: receiver?.fullName || 'Receiver',
+      payerUserId: payer.userId,
+      payerName: payer.name || 'Payer',
+      receiverUserId: receiver.userId,
+      receiverName: receiver.name || 'Receiver',
       amountPaise: paise,
+      ...(manualCanonical?{canonical:true,payer:payer.ref,receiver:receiver.ref}:{}),
     });
   };
 
@@ -379,6 +464,9 @@ export const SettlementsView: React.FC<{
                           receiverUserId: t.toUserId,
                           receiverName: t.toName,
                           amountPaise: t.amountPaise,
+                          payer:t.payer,
+                          receiver:t.receiver,
+                          canonical:t.canonical,
                         })
                       }
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-md cursor-pointer"
@@ -414,13 +502,13 @@ export const SettlementsView: React.FC<{
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Payer</label>
                 <select
-                  value={manualPayerId}
-                  onChange={(e) => setManualPayerId(Number(e.target.value))}
+                  value={manualPayerKey}
+                  onChange={(e) => {setManualPayerKey(e.target.value);const option=manualParticipants.find(p=>p.key===e.target.value);if(option?.userId)setManualPayerId(option.userId);}}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
-                  {groupMembers.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.fullName}
+                  {manualParticipants.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.name}
                     </option>
                   ))}
                 </select>
@@ -428,13 +516,13 @@ export const SettlementsView: React.FC<{
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Receiver</label>
                 <select
-                  value={manualReceiverId}
-                  onChange={(e) => setManualReceiverId(Number(e.target.value))}
+                  value={manualReceiverKey}
+                  onChange={(e) => {setManualReceiverKey(e.target.value);const option=manualParticipants.find(p=>p.key===e.target.value);if(option?.userId)setManualReceiverId(option.userId);}}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
-                  {groupMembers.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.fullName}
+                  {manualParticipants.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.name}
                     </option>
                   ))}
                 </select>
@@ -486,7 +574,7 @@ export const SettlementsView: React.FC<{
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {settlements.map((s) => (
-                  <tr key={s.id} className="h-12">
+                  <tr key={`${s.canonical?'canonical':'legacy'}-${s.group_id}-${s.id}`} className="h-12">
                     <td className="px-4 py-2.5 font-mono-num text-xs text-slate-500">
                       {s.created_at.slice(0, 10)}
                     </td>
@@ -500,6 +588,8 @@ export const SettlementsView: React.FC<{
                     <td className="px-4 py-2.5 text-xs font-semibold">
                       {s.status === 'confirmed' ? (
                         <span className="text-[#065F46]">Confirmed</span>
+                      ) : s.status === 'recorded' ? (
+                        <span className="text-amber-700">Payment reported — awaiting confirmation</span>
                       ) : (
                         <span className="text-amber-700">Awaiting Confirmation</span>
                       )}
@@ -508,10 +598,12 @@ export const SettlementsView: React.FC<{
                       {formatINR(s.amount_paise)}
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      {s.status !== 'confirmed' && s.receiver_user_id === currentUser.id ? (
+                      {s.canonical && s.status === 'pending' && s.payer_user_id === currentUser.id ? (
+                        <button type="button" onClick={()=>handleReportExisting(s)} className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-slate-700 text-white rounded cursor-pointer">Report payment</button>
+                      ) : s.status !== 'confirmed' && (s.receiver_user_id === currentUser.id || (s.canonical && s.canAdminVerify)) ? (
                         <button
                           type="button"
-                          onClick={() => handleConfirm(s.id)}
+                          onClick={() => handleConfirm(s)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#065F46] text-white rounded cursor-pointer"
                         >
                           <Check className="w-3 h-3" /> Confirm Receipt

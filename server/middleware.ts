@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
 import { readSessionToken, hashToken } from './security.ts';
-import { simplifyDebts, type MemberNetBalance, type SimplifiedTransfer } from './math.ts';
+import { allocateItemPayerCredits, simplifyDebts, type MemberNetBalance, type SimplifiedTransfer } from './math.ts';
 
 export interface AuthUser {
   id: number;
@@ -149,15 +149,22 @@ export function computeGroupBalances(groupId: number): {
   }
 
   const expenses = db
-    .prepare('SELECT id, paid_by_user_id, total_paise FROM expenses WHERE group_id = ?')
+    .prepare('SELECT id, paid_by_user_id, total_paise FROM expenses WHERE group_id = ? AND archived_at IS NULL')
     .all(groupId) as Array<{ id: number; paid_by_user_id: number; total_paise: number }>;
 
   let totalExpenditurePaise = 0;
   for (const exp of expenses) {
     totalExpenditurePaise += exp.total_paise;
-    const payer = balanceMap.get(exp.paid_by_user_id);
-    if (payer) {
-      payer.paidPaise += exp.total_paise;
+    const itemPayments = db.prepare(`
+      SELECT ep.paid_by_user_id, SUM(ei.total_paise) AS paid_paise
+      FROM expense_item_payers ep JOIN expense_items ei ON ei.id = ep.item_id
+      WHERE ei.expense_id = ? GROUP BY ep.paid_by_user_id
+    `).all(exp.id) as Array<{ paid_by_user_id: number; paid_paise: number }>;
+    const credits = allocateItemPayerCredits(exp.total_paise, exp.paid_by_user_id,
+      itemPayments.map((payment) => ({ payerId: payment.paid_by_user_id, totalPaise: payment.paid_paise })));
+    for (const [payerId, amount] of credits) {
+      const payer = balanceMap.get(payerId);
+      if (payer) payer.paidPaise += amount;
     }
   }
 
@@ -166,7 +173,7 @@ export function computeGroupBalances(groupId: number): {
       SELECT es.user_id, es.owed_paise
       FROM expense_splits es
       JOIN expenses e ON e.id = es.expense_id
-      WHERE e.group_id = ?
+      WHERE e.group_id = ? AND e.archived_at IS NULL
     `)
     .all(groupId) as Array<{ user_id: number; owed_paise: number }>;
 

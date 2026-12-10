@@ -1,7 +1,10 @@
 import { Router } from 'express';
+import { createHash } from 'node:crypto';
 import { db } from '../db.ts';
 import { todayYmd } from '../date.ts';
 import { getMembership, requireAuth, type AuthedRequest } from '../middleware.ts';
+import { detectItemCategory } from '../../shared/itemCategory.ts';
+import { assertLegacyFinanceWritable } from '../financeWriteControl.ts';
 import {
   calculateSplits,
   formatINR,
@@ -9,7 +12,6 @@ import {
   type SplitMethod,
   type SplitParticipantInput,
 } from '../math.ts';
-import { validateSafeImageDataUrl } from '../imageValidation.ts';
 
 export const expensesRouter = Router();
 
@@ -124,6 +126,7 @@ expensesRouter.get('/:id', requireAuth, (req: AuthedRequest, res) => {
         receipt_data_url: string | null;
         created_at: string;
         updated_at: string;
+        archived_at: string | null;
       }
     | undefined;
 
@@ -149,7 +152,9 @@ expensesRouter.get('/:id', requireAuth, (req: AuthedRequest, res) => {
     .all(expenseId);
 
   const itemsRaw = db
-    .prepare('SELECT * FROM expense_items WHERE expense_id = ? ORDER BY id ASC')
+    .prepare(`SELECT ei.*, ep.paid_by_user_id FROM expense_items ei
+      LEFT JOIN expense_item_payers ep ON ep.item_id = ei.id
+      WHERE ei.expense_id = ? ORDER BY ei.id ASC`)
     .all(expenseId) as Array<{
     id: number;
     name: string;
@@ -174,8 +179,8 @@ expensesRouter.get('/:id', requireAuth, (req: AuthedRequest, res) => {
     expense,
     splits,
     items,
-    canEdit: membership.role === 'admin' || expense.created_by_user_id === userId,
-    canDelete: membership.role === 'admin' || expense.created_by_user_id === userId,
+    canEdit: !expense.archived_at,
+    canDelete: !expense.archived_at,
   });
 });
 
@@ -193,9 +198,11 @@ interface ExpenseWritePayload {
   discountPaise?: number;
   expenseDate: string;
   receiptDataUrl?: string | null;
-  clearReceipt?: boolean;
   participants: SplitParticipantInput[];
   items?: ExpenseItemInput[];
+  idempotencyKey?: string;
+  expectedUpdatedAt?: string;
+  expectedVersion?: number;
 }
 
 
@@ -243,6 +250,7 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
       paidByUserId,
       ...(body.participants ?? []).map((p) => Number(p.userId)),
       ...(body.items ?? []).flatMap((i) => i.consumerUserIds.map(Number)),
+      ...(body.items ?? []).map((item) => Number(item.paidByUserId ?? paidByUserId)),
     ])
   );
 
@@ -251,15 +259,9 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  if (body.receiptDataUrl !== undefined && body.receiptDataUrl !== null && body.receiptDataUrl !== '') {
-    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
-      maxLength: 2_000_000,
-      label: 'Receipt attachment',
-    });
-    if (!imgCheck.valid) {
-      res.status(400).json({ error: imgCheck.error });
-      return;
-    }
+  if (body.receiptDataUrl && body.receiptDataUrl.length > 2_000_000) {
+    res.status(400).json({ error: 'Receipt attachment is too large (max ~1.5 MB).' });
+    return;
   }
 
   let computed;
@@ -279,6 +281,7 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const expenseId = db.transaction(() => {
+    assertLegacyFinanceWritable(groupId);
     const expId = Number(
       db
         .prepare(`
@@ -309,9 +312,10 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
 
     if (body.splitMethod === 'itemized' && body.items) {
       const insertItem = db.prepare(`
-        INSERT INTO expense_items (expense_id, name, unit_price_paise, quantity, total_paise)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO expense_items (expense_id, name, unit_price_paise, quantity, total_paise, category)
+        VALUES (?, ?, ?, ?, ?, ?)
       `);
+      const insertPayer = db.prepare('INSERT INTO expense_item_payers (item_id, paid_by_user_id) VALUES (?, ?)');
       const insertConsumer = db.prepare(`
         INSERT INTO item_consumers (item_id, user_id, share_weight) VALUES (?, ?, 1)
       `);
@@ -319,9 +323,10 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
       for (const item of body.items) {
         const itemTotal = Math.round(item.unitPricePaise) * Math.round(item.quantity);
         const itemId = Number(
-          insertItem.run(expId, item.name.trim(), Math.round(item.unitPricePaise), Math.round(item.quantity), itemTotal)
+          insertItem.run(expId, item.name.trim(), Math.round(item.unitPricePaise), Math.round(item.quantity), itemTotal, detectItemCategory(item.name))
             .lastInsertRowid
         );
+        insertPayer.run(itemId, Number(item.paidByUserId ?? paidByUserId));
         for (const cid of Array.from(new Set(item.consumerUserIds))) {
           insertConsumer.run(itemId, cid);
         }
@@ -359,7 +364,7 @@ expensesRouter.post('/', requireAuth, (req: AuthedRequest, res) => {
     }
 
     return expId;
-  })();
+  }).immediate();
 
   res.status(201).json({ expenseId, computed });
 });
@@ -370,7 +375,7 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
   const body = req.body as ExpenseWritePayload;
 
   const existing = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId) as
-    | { group_id: number; created_by_user_id: number; title: string }
+    | { group_id: number; created_by_user_id: number; title: string; version: number; updated_at: string; archived_at: string | null }
     | undefined;
 
   if (!existing) {
@@ -379,8 +384,8 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const membership = getMembership(existing.group_id, userId);
-  if (!membership || (membership.role !== 'admin' && existing.created_by_user_id !== userId)) {
-    res.status(403).json({ error: 'Only the expense creator or a group admin can edit this expense.' });
+  if (!membership) {
+    res.status(403).json({ error: 'Only registered members of this group can edit its expenses.' });
     return;
   }
 
@@ -389,21 +394,15 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
     updatedPayerId,
     ...(body.participants ?? []).map((participant) => Number(participant.userId)),
     ...(body.items ?? []).flatMap((item) => (item.consumerUserIds ?? []).map(Number)),
+    ...(body.items ?? []).map((item) => Number(item.paidByUserId ?? updatedPayerId)),
   ]));
   if (!validateGroupUsers(existing.group_id, updatedParticipantIds)) {
     res.status(400).json({ error: 'Payer and all split participants must belong to this group.' });
     return;
   }
-  const wantsClearReceipt = body.clearReceipt === true || body.receiptDataUrl === null || body.receiptDataUrl === '';
-  if (!wantsClearReceipt && body.receiptDataUrl !== undefined) {
-    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
-      maxLength: 2_000_000,
-      label: 'Receipt attachment',
-    });
-    if (!imgCheck.valid) {
-      res.status(400).json({ error: imgCheck.error });
-      return;
-    }
+  if (body.receiptDataUrl && body.receiptDataUrl.length > 2_000_000) {
+    res.status(400).json({ error: 'Receipt attachment is too large (max ~1.5 MB).' });
+    return;
   }
 
   const title = (body.title ?? '').trim();
@@ -433,79 +432,76 @@ expensesRouter.put('/:id', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  db.transaction(() => {
-    db.prepare(`
-      UPDATE expenses
-      SET paid_by_user_id = ?, title = ?, description = ?, notes = ?, category = ?,
-          split_method = ?, subtotal_paise = ?, tax_paise = ?, tip_paise = ?, discount_paise = ?,
-          total_paise = ?, expense_date = ?,
-          receipt_data_url = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, receipt_data_url) END,
-          updated_at = datetime('now')
-      WHERE id = ?
-    `).run(
-      Number(body.paidByUserId),
-      title,
-      (body.description ?? '').trim(),
-      (body.notes ?? '').trim(),
-      body.category || 'Food',
-      body.splitMethod,
-      computed.subtotalPaise,
-      computed.taxPaise,
-      computed.tipPaise,
-      computed.discountPaise,
-      computed.totalPaise,
-      expenseDate,
-      wantsClearReceipt ? 1 : 0,
-      wantsClearReceipt ? null : body.receiptDataUrl ?? null,
-      expenseId
-    );
-
-    db.prepare('DELETE FROM expense_items WHERE expense_id = ?').run(expenseId);
-    db.prepare('DELETE FROM expense_splits WHERE expense_id = ?').run(expenseId);
-
-    if (body.splitMethod === 'itemized' && body.items) {
-      const insertItem = db.prepare(`
-        INSERT INTO expense_items (expense_id, name, unit_price_paise, quantity, total_paise)
-        VALUES (?, ?, ?, ?, ?)
-      `);
-      const insertConsumer = db.prepare(`
-        INSERT INTO item_consumers (item_id, user_id, share_weight) VALUES (?, ?, 1)
-      `);
-      for (const item of body.items) {
-        const itemTotal = Math.round(item.unitPricePaise) * Math.round(item.quantity);
-        const itemId = Number(
-          insertItem.run(expenseId, item.name.trim(), Math.round(item.unitPricePaise), Math.round(item.quantity), itemTotal)
-            .lastInsertRowid
-        );
-        for (const cid of Array.from(new Set(item.consumerUserIds))) {
-          insertConsumer.run(itemId, cid);
+  const key=String(body.idempotencyKey??'').trim();
+  if(key.length<8||key.length>128){res.status(400).json({error:'An expense edit idempotency key is required.'});return;}
+  const expectedVersion=Number(body.expectedVersion??existing.version??1);
+  if(!Number.isSafeInteger(expectedVersion)||expectedVersion<1){res.status(400).json({error:'A valid expense version is required.'});return;}
+  const requestHash=createHash('sha256').update(JSON.stringify({operation:'expense_edit',groupId:existing.group_id,expenseId,expectedVersion,body})).digest('hex');
+  const itemKeys=(body.items??[]).map((item,index)=>String((item as any).key??index));
+  if(new Set(itemKeys).size!==itemKeys.length){res.status(400).json({error:'Each expense item must have a unique key.'});return;}
+  try{
+    const result=db.transaction(()=>{
+      assertLegacyFinanceWritable(existing.group_id);
+      const prior=db.prepare('SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?')
+        .get(existing.group_id,userId,key) as {request_hash:string;result_json:string|null}|undefined;
+      if(prior){
+        if(prior.request_hash!==requestHash)throw Object.assign(new Error('This expense idempotency key was reused with different details.'),{status:409,code:'IDEMPOTENCY_CONFLICT'});
+        if(prior.result_json)return {...JSON.parse(prior.result_json),replayed:true};
+        throw Object.assign(new Error('This expense edit requires reviewed recovery.'),{status:409,code:'FINANCE_OPERATION_INCOMPLETE'});
+      }
+      const current=db.prepare('SELECT * FROM expenses WHERE id=? AND group_id=?').get(expenseId,existing.group_id) as any;
+      if(!current||current.archived_at||Number(current.version)!==expectedVersion||
+        (body.expectedUpdatedAt&&body.expectedUpdatedAt!==current.updated_at)||Number(current.version)!==Number(existing.version))
+        throw Object.assign(new Error('Expense changed since it was loaded or is archived. Refresh and try again.'),{status:409,code:'STALE_EXPENSE_VERSION'});
+      const journal=db.prepare(`INSERT INTO group_legacy_financial_operations(group_id,actor_user_id,idempotency_key,request_hash,operation_type,target_expense_id)
+        VALUES(?,?,?,?,'expense_edit',?)`).run(existing.group_id,userId,key,requestHash,expenseId);
+      const operationId=Number(journal.lastInsertRowid);
+      const previousItems=db.prepare('SELECT * FROM expense_items WHERE expense_id=? ORDER BY id').all(expenseId) as any[];
+      const children={items:previousItems.map((item:any)=>({
+        id:item.id,expense_id:item.expense_id,client_key:item.client_key??null,name:item.name,unit_price_paise:item.unit_price_paise,quantity:item.quantity,total_paise:item.total_paise,category:item.category??'Other',
+        payers:db.prepare('SELECT item_id,paid_by_user_id FROM expense_item_payers WHERE item_id=? ORDER BY paid_by_user_id').all(item.id),
+        consumers:db.prepare('SELECT id,item_id,user_id,share_weight FROM item_consumers WHERE item_id=? ORDER BY id').all(item.id),
+      })),splits:db.prepare('SELECT * FROM expense_splits WHERE expense_id=? ORDER BY id').all(expenseId)};
+      db.prepare(`INSERT INTO legacy_expense_revision_snapshots(group_id,expense_id,prior_version,operation_id,actor_user_id,expense_json,children_json)
+        VALUES(?,?,?,?,?,?,?)`).run(existing.group_id,expenseId,expectedVersion,operationId,userId,JSON.stringify(current),JSON.stringify(children));
+      const changed=db.prepare(`UPDATE expenses SET paid_by_user_id=?,title=?,description=?,notes=?,category=?,split_method=?,subtotal_paise=?,tax_paise=?,tip_paise=?,discount_paise=?,total_paise=?,expense_date=?,receipt_data_url=COALESCE(?,receipt_data_url),updated_at=datetime('now'),version=version+1
+        WHERE id=? AND group_id=? AND version=? AND archived_at IS NULL`).run(Number(body.paidByUserId),title,(body.description??'').trim(),(body.notes??'').trim(),body.category||'Food',body.splitMethod,
+          computed.subtotalPaise,computed.taxPaise,computed.tipPaise,computed.discountPaise,computed.totalPaise,expenseDate,body.receiptDataUrl??null,expenseId,existing.group_id,expectedVersion);
+      if(changed.changes!==1)throw Object.assign(new Error('Expense changed before the revision could be written.'),{status:409,code:'STALE_EXPENSE_VERSION'});
+      db.prepare('DELETE FROM item_consumers WHERE item_id IN (SELECT id FROM expense_items WHERE expense_id=?)').run(expenseId);
+      db.prepare('DELETE FROM expense_item_payers WHERE item_id IN (SELECT id FROM expense_items WHERE expense_id=?)').run(expenseId);
+      db.prepare('DELETE FROM expense_items WHERE expense_id=?').run(expenseId);
+      db.prepare('DELETE FROM expense_splits WHERE expense_id=?').run(expenseId);
+      if(body.splitMethod==='itemized'&&body.items){
+        const insertItem=db.prepare('INSERT INTO expense_items(expense_id,client_key,name,unit_price_paise,quantity,total_paise,category) VALUES(?,?,?,?,?,?,?)');
+        const insertPayer=db.prepare('INSERT INTO expense_item_payers(item_id,paid_by_user_id) VALUES(?,?)');
+        const insertConsumer=db.prepare('INSERT INTO item_consumers(item_id,user_id,share_weight) VALUES(?,?,1)');
+        for(let index=0;index<body.items.length;index++){
+          const item=body.items[index],itemKey=itemKeys[index],itemTotal=Math.round(item.unitPricePaise)*Math.round(item.quantity);
+          const itemId=Number(insertItem.run(expenseId,itemKey,item.name.trim(),Math.round(item.unitPricePaise),Math.round(item.quantity),itemTotal,detectItemCategory(item.name)).lastInsertRowid);
+          insertPayer.run(itemId,Number(item.paidByUserId??updatedPayerId));
+          for(const consumerId of [...new Set(item.consumerUserIds??[])])insertConsumer.run(itemId,consumerId);
         }
       }
-    }
-
-    const insertSplit = db.prepare(`
-      INSERT INTO expense_splits (expense_id, user_id, owed_paise, item_subtotal_paise, shared_charges_paise, share_meta)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    for (const s of computed.splits) {
-      insertSplit.run(expenseId, s.userId, s.owedPaise, s.itemSubtotalPaise, s.sharedChargesPaise, s.shareMeta);
-    }
-
-    db.prepare(`
-      INSERT INTO activity_logs (group_id, user_id, action, entity_type, entity_id, summary)
-      VALUES (?, ?, 'expense_updated', 'expense', ?, ?)
-    `).run(existing.group_id, userId, expenseId, `${req.user!.fullName} updated "${title}" (${formatINR(computed.totalPaise)})`);
-  })();
-
-  res.json({ ok: true, computed });
+      const insertSplit=db.prepare('INSERT INTO expense_splits(expense_id,user_id,owed_paise,item_subtotal_paise,shared_charges_paise,share_meta) VALUES(?,?,?,?,?,?)');
+      for(const split of computed.splits)insertSplit.run(expenseId,split.userId,split.owedPaise,split.itemSubtotalPaise,split.sharedChargesPaise,split.shareMeta);
+      db.prepare(`INSERT INTO activity_logs(group_id,user_id,action,entity_type,entity_id,summary) VALUES(?,?,'expense_updated','expense',?,?)`)
+        .run(existing.group_id,userId,expenseId,`${req.user!.fullName} updated "${title}" (${formatINR(computed.totalPaise)})`);
+      const response={ok:true,expenseId,version:expectedVersion+1,computed};
+      db.prepare(`UPDATE group_legacy_financial_operations SET result_expense_id=?,result_json=?,completed_at=datetime('now') WHERE id=? AND request_hash=?`)
+        .run(expenseId,JSON.stringify(response),operationId,requestHash);
+      return response;
+    }).immediate();
+    res.status(result.replayed?200:200).json(result);
+  }catch(error){const failure=error as any;res.status(failure.status??409).json({error:failure.message??'Expense edit failed; retry with the same idempotency key.',code:failure.code??'EXPENSE_EDIT_FAILED'});}
 });
 
 expensesRouter.delete('/:id', requireAuth, (req: AuthedRequest, res) => {
   const expenseId = Number(req.params.id);
   const userId = req.user!.id;
 
-  const existing = db.prepare('SELECT group_id, created_by_user_id, title FROM expenses WHERE id = ?').get(expenseId) as
-    | { group_id: number; created_by_user_id: number; title: string }
+  const existing = db.prepare('SELECT group_id, title, updated_at, archived_at, version FROM expenses WHERE id = ?').get(expenseId) as
+    | { group_id: number; title: string; updated_at: string; archived_at: string | null; version: number }
     | undefined;
 
   if (!existing) {
@@ -514,18 +510,50 @@ expensesRouter.delete('/:id', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const membership = getMembership(existing.group_id, userId);
-  if (!membership || (membership.role !== 'admin' && existing.created_by_user_id !== userId)) {
-    res.status(403).json({ error: 'Only the expense creator or a group admin can delete this expense.' });
+  if (!membership) {
+    res.status(403).json({ error: 'Only registered group members can archive or delete expenses.' });
     return;
   }
 
-  db.transaction(() => {
-    db.prepare('DELETE FROM expenses WHERE id = ?').run(expenseId);
+  const body = (req.body ?? {}) as { idempotencyKey?: string; expectedUpdatedAt?: string; expectedVersion?: number; reason?: string };
+  const key = String(body.idempotencyKey ?? '').trim();
+  const expected = String(body.expectedUpdatedAt ?? '');
+  if (key.length < 8 || key.length > 128) {
+    res.status(400).json({ error: 'An expense archive idempotency key is required.' });
+    return;
+  }
+  const expectedVersion=Number(body.expectedVersion??existing.version??1);
+  const requestHash = createHash('sha256').update(JSON.stringify({ operation: 'expense_archive', groupId: existing.group_id, expenseId, expected, expectedVersion, reason: String(body.reason ?? '').trim() })).digest('hex');
+  try {
+    const outcome = db.transaction(() => {
+      const prior = db.prepare('SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?')
+        .get(existing.group_id, userId, key) as { request_hash: string; result_json: string | null } | undefined;
+      if (prior) {
+        if (prior.request_hash !== requestHash) throw new Error('IDEMPOTENCY_CONFLICT');
+        if (prior.result_json) return JSON.parse(prior.result_json);
+        throw new Error('INCOMPLETE_OPERATION');
+      }
+      assertLegacyFinanceWritable(existing.group_id);
+      const current = db.prepare('SELECT updated_at,archived_at,version FROM expenses WHERE id=? AND group_id=?').get(expenseId, existing.group_id) as { updated_at: string; archived_at: string | null; version:number } | undefined;
+      if (!current || current.archived_at || current.updated_at !== expected || current.version!==expectedVersion || current.version!==existing.version) throw new Error('STALE_EXPENSE_VERSION');
+      db.prepare(`INSERT INTO group_legacy_financial_operations(group_id,actor_user_id,idempotency_key,request_hash,operation_type,target_expense_id)
+        VALUES (?,?,?,?, 'expense_archive',?)`).run(existing.group_id, userId, key, requestHash, expenseId);
+      const updated = db.prepare(`UPDATE expenses SET archived_at=datetime('now'),archived_by_user_id=?,archive_reason=?,updated_at=datetime('now'),version=version+1
+        WHERE id=? AND group_id=? AND updated_at=? AND version=? AND archived_at IS NULL`).run(userId, String(body.reason ?? '').trim().slice(0, 500), expenseId, existing.group_id, expected,expectedVersion);
+      if (updated.changes !== 1) throw new Error('STALE_EXPENSE_VERSION');
     db.prepare(`
       INSERT INTO activity_logs (group_id, user_id, action, entity_type, entity_id, summary)
-      VALUES (?, ?, 'expense_deleted', 'expense', ?, ?)
-    `).run(existing.group_id, userId, expenseId, `${req.user!.fullName} deleted expense "${existing.title}"`);
-  })();
-
-  res.json({ ok: true });
+      VALUES (?, ?, 'expense_archived', 'expense', ?, ?)
+    `).run(existing.group_id, userId, expenseId, `${req.user!.fullName} archived expense "${existing.title}"`);
+      const result = { ok: true, expenseId, archived: true };
+      db.prepare(`UPDATE group_legacy_financial_operations SET result_json=?,completed_at=datetime('now') WHERE group_id=? AND actor_user_id=? AND idempotency_key=?`)
+        .run(JSON.stringify(result), existing.group_id, userId, key);
+      return result;
+    }).immediate();
+    res.json(outcome);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'IDEMPOTENCY_CONFLICT') return res.status(409).json({ error: 'This expense operation key conflicts with a prior request.' });
+    if (error instanceof Error && error.message === 'STALE_EXPENSE_VERSION') return res.status(409).json({ error: 'Expense changed since it was loaded or was already archived. Refresh and try again.', code: 'STALE_EXPENSE_VERSION' });
+    throw error;
+  }
 });

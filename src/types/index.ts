@@ -86,19 +86,25 @@ export interface MemberNetBalance {
 export interface SimplifiedTransfer {
   groupId?: number;
   groupName?: string;
-  fromUserId: number;
+  fromUserId: number | null;
+  fromGuestMemberId?: number | null;
   fromName: string;
-  toUserId: number;
+  toUserId: number | null;
+  toGuestMemberId?: number | null;
   toName: string;
   toUpiId: string | null;
   amountPaise: number;
+  payer?: { kind: 'member'; userId: number } | { kind: 'guest'; guestMemberId: number };
+  receiver?: { kind: 'member'; userId: number } | { kind: 'guest'; guestMemberId: number };
+  canonical?: boolean;
 }
 
 export interface ExpenseRecord {
   id: number;
   group_id: number;
   group_name: string;
-  paid_by_user_id: number;
+  paid_by_user_id: number | null;
+  paid_by_guest_member_id?: number | null;
   payer_name: string;
   created_by_user_id: number;
   creator_name: string;
@@ -115,18 +121,24 @@ export interface ExpenseRecord {
   expense_date: string;
   receipt_data_url?: string | null;
   created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+  canonicalId?: number;
+  version?: number;
   participantCount?: number;
   myOwedPaise?: number;
-  splits?: Array<{ user_id: number; full_name: string; owed_paise: number }>;
+  splits?: Array<{ user_id: number | null; guest_member_id?: number | null; full_name: string; owed_paise: number }>;
 }
 
 export interface SettlementRecord {
   id: number;
   group_id: number;
   group_name?: string;
-  payer_user_id: number;
+  payer_user_id: number | null;
+  payer_guest_member_id?: number | null;
   payer_name: string;
-  receiver_user_id: number;
+  receiver_user_id: number | null;
+  receiver_guest_member_id?: number | null;
   receiver_name: string;
   receiver_upi_id?: string | null;
   amount_paise: number;
@@ -136,6 +148,12 @@ export interface SettlementRecord {
   notes: string;
   created_at: string;
   confirmed_at: string | null;
+  canonicalId?: number;
+  canonical?: boolean;
+  canAdminVerify?: boolean;
+  recipient_upi_id_snapshot?: string | null;
+  confirmationProvenance?: 'legacy_unknown' | 'recorded' | 'not_confirmed';
+  confirmation_evidence_reference?: string | null;
 }
 
 export interface NotificationRecord {
@@ -388,3 +406,4 @@ export interface TripLedgerDetail {
     transfers: SimplifiedTransfer[];
   };
 }
+

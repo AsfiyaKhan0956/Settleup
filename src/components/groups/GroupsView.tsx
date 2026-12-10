@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Check, FolderPlus, Loader2, Mail, Plus, Search, X } from 'lucide-react';
+import { Check, FolderPlus, Loader2, MessageCircle, Plus, Search, X } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
-import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
-import { UserAvatar } from '../common/BrandMark.tsx';
 import type { AppRoute, GroupSummary, PendingUserInvitation } from '../../types/index.ts';
+import { GroupCards } from './GroupCards.tsx';
+import { loadGroupViewData } from './groupViewData.ts';
 
 interface GroupsViewProps {
   onSelectGroup: (groupId: number) => void;
@@ -31,7 +31,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   const [newDesc, setNewDesc] = useState('');
   const [newCategory, setNewCategory] = useState('Friends');
   const [newColor, setNewColor] = useState('#065F46');
-  const [inviteEmailsRaw, setInviteEmailsRaw] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
 
@@ -42,13 +41,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     if (category !== 'All') params.set('category', category);
     if (showArchived) params.set('archived', 'true');
 
-    Promise.all([
-      apiRequest<{ groups: GroupSummary[] }>(`/api/groups?${params.toString()}`),
-      apiRequest<{ invitations: PendingUserInvitation[] }>('/api/groups/my-pending-invitations'),
-    ])
-      .then(([grpRes, invRes]) => {
-        setGroups(grpRes.groups);
-        setPendingInvitations(invRes.invitations);
+    void loadGroupViewData(
+      () => apiRequest<{ groups: GroupSummary[] }>(`/api/groups?${params.toString()}`),
+      () => apiRequest<{ invitations: PendingUserInvitation[] }>('/api/groups/my-pending-invitations'),
+    )
+      .then(({ groups: nextGroups, invitations, groupError }) => {
+        setGroups(nextGroups ?? []);
+        setPendingInvitations(invitations);
+        if (groupError) {
+          onToast?.(groupError instanceof Error ? groupError.message : 'Unable to load groups.', 'error');
+        }
       })
       .finally(() => setLoading(false));
   };
@@ -88,11 +90,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     }
     setCreating(true);
     try {
-      const memberEmails = inviteEmailsRaw
-        .split(/[,\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
       const res = await apiRequest<{
         groupId: number;
       }>('/api/groups', {
@@ -107,19 +104,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       setCreateOpen(false);
       setNewName('');
       setNewDesc('');
-      setInviteEmailsRaw('');
-      if (memberEmails.length) {
-        try {
-          const delivery = await apiRequest<{ ok: boolean; sentCount: number; failedIndexes: number[] }>(`/api/groups/${res.groupId}/invitations/email`, {
-            method: 'POST',
-            body: JSON.stringify({ recipients: memberEmails, requestId: crypto.randomUUID().replaceAll('-', '') }),
-          });
-          const failed = delivery.failedIndexes.map((index) => memberEmails[index]).filter(Boolean);
-          onToast?.(delivery.ok ? `Group created and invitations sent to ${delivery.sentCount} recipient(s).` : `Group created; email failed for ${failed.join(', ') || 'one or more recipients'}.`, delivery.ok ? 'success' : 'error');
-        } catch (emailError) {
-          onToast?.(emailError instanceof Error ? `Group created, but invitation email failed: ${emailError.message}` : 'Group created, but invitation email could not be confirmed.', 'error');
-        }
-      }
       onSelectGroup(res.groupId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create group.');
@@ -154,7 +138,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       {pendingInvitations.length > 0 && (
         <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-5 space-y-3">
           <div className="flex items-center gap-2">
-            <Mail className="w-4 h-4 text-[#065F46]" />
+            <MessageCircle className="w-4 h-4 text-[#065F46]" />
             <h2 className="font-display text-sm font-bold text-slate-900">
               Pending Group Invitations ({pendingInvitations.length})
             </h2>
@@ -262,65 +246,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
           <p className="text-sm text-slate-600">Create a group or adjust your search filters.</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {groups.map((g) => (
-            <div
-              key={g.id}
-              onClick={() => onSelectGroup(g.id)}
-              className="bg-white border border-slate-200 hover:border-slate-300 rounded-xl p-5 flex flex-col justify-between transition-colors cursor-pointer"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-3">
-                  <div
-                    className="w-11 h-11 rounded-xl text-white font-display font-bold text-sm flex items-center justify-center shrink-0"
-                    style={{ backgroundColor: g.coverColor }}
-                  >
-                    {g.name.slice(0, 2).toUpperCase()}
-                  </div>
-                  <span className="text-xs text-slate-500">
-                    {g.category} {g.isArchived ? '· Archived' : ''}
-                  </span>
-                </div>
-
-                <h2 className="font-display text-lg font-bold text-slate-900 mt-3.5">{g.name}</h2>
-                <p className="text-xs text-slate-600 mt-1 line-clamp-2 min-h-[2rem]">
-                  {g.description || 'Shared expense workspace'}
-                </p>
-
-                <div className="flex items-center gap-1.5 mt-4">
-                  <div className="flex -space-x-2">
-                    {g.members.slice(0, 5).map((m) => (
-                      <UserAvatar key={m.userId} name={m.fullName} avatarUrl={m.avatarUrl} size="sm" />
-                    ))}
-                  </div>
-                  <span className="text-xs text-slate-500 ml-1">
-                    {g.memberCount} {g.memberCount === 1 ? 'member' : 'members'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between text-xs">
-                <div>
-                  <span className="text-slate-500 block">Total spent</span>
-                  <span className="font-mono-num font-semibold text-slate-900">
-                    {formatINR(g.totalExpenditurePaise)}
-                  </span>
-                </div>
-                {(() => {
-                  const groupBalance = formatBalanceDisplay(g.myNetBalancePaise);
-                  return (
-                    <div className="text-right">
-                      <span className="text-slate-500 block">Your balance</span>
-                      <span className={`font-mono-num font-semibold ${groupBalance.toneClass}`}>
-                        {groupBalance.text}
-                      </span>
-                    </div>
-                  );
-                })()}
-              </div>
-            </div>
-          ))}
-        </div>
+        <GroupCards groups={groups} onSelectGroup={onSelectGroup} />
       )}
 
       {/* Create Group Modal */}
@@ -400,22 +326,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                     ))}
                   </div>
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Invite Members by Email (Optional)
-                </label>
-                <textarea
-                  rows={2}
-                  value={inviteEmailsRaw}
-                  onChange={(e) => setInviteEmailsRaw(e.target.value)}
-                  placeholder="Enter email addresses separated by commas"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Invited friends receive a link to accept or decline. You can also invite via Phone, Link, or QR Code after creation.
-                </p>
               </div>
 
               <div className="flex justify-end gap-3 pt-2">

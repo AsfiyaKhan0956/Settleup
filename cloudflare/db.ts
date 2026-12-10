@@ -1,6 +1,8 @@
 
 export interface CloudflareEnv {
   DB: D1Database;
+  /** Explicitly set to "false" to allow group creation; all other values pause it. */
+  GROUP_CREATION_PAUSED?: string;
 }
 
 export async function dbAll<T = Record<string, unknown>>(

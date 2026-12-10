@@ -41,6 +41,9 @@ const ExpensesHistoryView = lazy(() =>
 const TripLedgerView = lazy(() =>
   import('./components/balances/TripLedgerView.tsx').then((m) => ({ default: m.TripLedgerView })),
 );
+const ManualTripBalancesView = lazy(() =>
+  import('./components/balances/ManualTripBalancesView.tsx').then((m) => ({ default: m.ManualTripBalancesView })),
+);
 const AnalyticsView = lazy(() =>
   import('./components/analytics/AnalyticsView.tsx').then((m) => ({ default: m.AnalyticsView })),
 );
@@ -243,21 +246,23 @@ export default function App() {
       setShowTour(true);
     }
     const pendingToken = readPendingInviteToken();
-    if (pendingToken) {
-      try {
-        const conversion = await apiRequest<{ ok: true; groupId: number; alreadyMember: boolean }>(
-          '/api/groups/guest-session/convert', { method: 'POST', body: JSON.stringify({}) }
-        );
+    try {
+      const conversion = await apiRequest<{ ok: true; groupId: number; alreadyMember: boolean }>(
+        '/api/groups/guest-session/convert', { method: 'POST', body: JSON.stringify({}) }
+      );
+      if (conversion.ok) {
         savePendingInviteToken(null);
         navigate('/groups', { groupId: conversion.groupId });
         showToast(conversion.alreadyMember ? 'Your guest identity is linked to your existing group membership.' : 'Your guest identity is now linked to your account.', 'success');
-      } catch {
-        // Ordinary registered invitations still use the existing accept flow when no joined guest session exists.
+      }
+    } catch {
+      // Conversion is optional; preserve the ordinary registered invitation flow.
+      if (pendingToken) {
         loadInvitePreview(pendingToken);
         navigate('/groups');
+      } else {
+        navigate('/dashboard');
       }
-    } else {
-      navigate('/dashboard');
     }
   };
 
@@ -644,7 +649,8 @@ export default function App() {
             <BalancesView currentUser={user} onOpenPayQr={(target) => setPayTarget(target)} />
           )}
 
-          {(route === '/manual-balances' || route === '/trip-ledger') && <TripLedgerView onToast={showToast} />}
+          {route === '/manual-balances' && <ManualTripBalancesView onToast={showToast} />}
+          {route === '/trip-ledger' && <TripLedgerView onToast={showToast} />}
 
           {route === '/settlements' && (
             <SettlementsView
@@ -693,3 +699,4 @@ export default function App() {
     </>
   );
 }
+

@@ -15,6 +15,7 @@ import { assistantRouter } from './server/routes/assistant.ts';
 import { personalRouter } from './server/routes/personal.ts';
 import { manualBalancesRouter } from './server/routes/manualBalances.ts';
 import { tripLedgerRouter } from './server/routes/tripLedger.ts';
+import { groupFinanceRouter } from './server/routes/groupFinance.ts';
 
 function validateProductionConfiguration(): void {
   const appTimeZone = process.env.APP_TIME_ZONE?.trim() || 'Asia/Kolkata';
@@ -93,6 +94,7 @@ async function startServer() {
   app.use('/api/personal', personalRouter);
   app.use('/api/manual-balances', manualBalancesRouter);
   app.use('/api/trip-ledger', tripLedgerRouter);
+  app.use('/api/group-finance', groupFinanceRouter);
 
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -100,6 +102,11 @@ async function startServer() {
 
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) { next(err); return; }
+    if (err && typeof err === 'object' && 'status' in err && 'code' in err) {
+      const controlled = err as { status: number; code: string; message?: string };
+      res.status(controlled.status).json({ error: controlled.message ?? 'Financial write is temporarily unavailable.', code: controlled.code });
+      return;
+    }
     console.error('Unhandled SettleUp request error:', err);
     res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
   });

@@ -4,13 +4,10 @@ import {
   ArrowRight,
   Camera,
   Check,
-  Copy,
   Download,
   Link2,
   Loader2,
-  Mail,
   MessageCircle,
-  Phone,
   Plus,
   QrCode,
   Receipt,
@@ -20,9 +17,10 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { apiRequest } from '../../services/api.ts';
+import { apiRequest, ApiError } from '../../services/api.ts';
 import QRCode from 'qrcode';
-import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
+import { formatINR } from '../../utils/currency.ts';
+import { clearPersistentIdempotencyKey, persistentIdempotencyKey } from '../../utils/idempotency.ts';
 import { UserAvatar } from '../common/BrandMark.tsx';
 import type {
   ActivityRecord,
@@ -45,13 +43,18 @@ interface GroupWorkspaceViewProps {
   onOpenPayQr: (transfer: {
     groupId: number;
     groupName: string;
-    payerUserId: number;
+    payerUserId: number | null;
     payerName: string;
-    receiverUserId: number;
+    receiverUserId: number | null;
     receiverName: string;
     amountPaise: number;
+    payer?: SimplifiedTransfer['payer'];
+    receiver?: SimplifiedTransfer['receiver'];
+    canonical?: boolean;
   }) => void;
 }
+
+type WorkspaceMember = Omit<MemberNetBalance, 'userId'> & { userId: number | null; guestMemberId?: number };
 
 export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
   groupId,
@@ -75,34 +78,26 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
     createdAt: string;
     totalExpenditurePaise: number;
     confirmedSettledPaise: number;
+    financeMode?: 'legacy' | 'canonical';
   } | null>(null);
-  const [members, setMembers] = useState<MemberNetBalance[]>([]);
+  const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [transfers, setTransfers] = useState<SimplifiedTransfer[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [invitations, setInvitations] = useState<GroupInvitationItem[]>([]);
+  const [invitationEvents, setInvitationEvents] = useState<Array<{ id: number; invitation_id: number; event_type: string; actor_name: string | null; created_at: string }>>([]);
   const [inviteQr, setInviteQr] = useState<string | null>(null);
   const [qrSourceUrl, setQrSourceUrl] = useState('');
   const [inviteUrl, setInviteUrl] = useState<string>('');
-  const [smtpConfigured, setSmtpConfigured] = useState<boolean>(false);
-  const [smsConfigured, setSmsConfigured] = useState<boolean>(false);
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [settlements, setSettlements] = useState<SettlementRecord[]>([]);
 
-  const [inviteChannel, setInviteChannel] = useState<'email' | 'whatsapp' | 'sms' | 'qr'>('email');
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [emailRequest, setEmailRequest] = useState<{ key: string; id: string } | null>(null);
-  const [phoneCountryCode, setPhoneCountryCode] = useState('+91');
-  const [invitePhone, setInvitePhone] = useState('');
-  const [phoneDeliveryMode, setPhoneDeliveryMode] = useState<'whatsapp' | 'sms'>('whatsapp');
+  const [inviteChannel, setInviteChannel] = useState<'whatsapp' | 'qr'>('qr');
   const [inviteBusy, setInviteBusy] = useState(false);
   const [autoLinkAttemptedForGroup, setAutoLinkAttemptedForGroup] = useState<number | null>(null);
   const [lastInviteFeedback, setLastInviteFeedback] = useState<{
     channel: string;
-    deliveryMode?: string;
     inviteUrl: string;
     whatsappShareUrl: string;
-    smsShareUrl?: string;
-    emailShareUrl?: string;
     deliveryStatus: string;
     deliveryError?: string | null;
     hasExistingAccount?: boolean;
@@ -115,27 +110,68 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
     setLoading(true);
     apiRequest<{
       group: NonNullable<typeof group>;
-      members: MemberNetBalance[];
+      members: WorkspaceMember[];
       transfers: SimplifiedTransfer[];
       expenses: ExpenseRecord[];
       invitations: GroupInvitationItem[];
+      invitationEvents?: Array<{ id: number; invitation_id: number; event_type: string; actor_name: string | null; created_at: string }>;
       inviteQrDataUrl: string | null;
       activeInviteUrl: string | null;
-      smtpConfigured: boolean;
-      smsConfigured?: boolean;
       activities: ActivityRecord[];
       settlements: SettlementRecord[];
     }>(`/api/groups/${groupId}`)
-      .then((res) => {
-        setGroup(res.group);
-        setEditName(res.group.name);
-        setEditDesc(res.group.description);
-        setMembers(res.members);
-        setTransfers(res.transfers);
-        setExpenses(res.expenses);
+      .then(async (res) => {
+        let workspace = res;
+        try {
+          const finance = await apiRequest<any>(`/api/group-finance/groups/${groupId}/summary`);
+          const financeByIdentity = new Map<string, any>(finance.members.map((member: any) => [member.kind === 'guest' ? `guest:${member.guestMemberId}` : `member:${member.userId}`, member]));
+          const workspaceMembers = res.members.map((member) => {
+            const key = member.isGuest ? `guest:${member.guestMemberId}` : `member:${member.userId}`;
+            const balance = financeByIdentity.get(key);
+            if (!balance) return member;
+            financeByIdentity.delete(key);
+            return { ...member, paidPaise: balance.paidPaise, owedPaise: balance.owedPaise, netPaise: balance.netPaise,
+              settlementsPaidPaise: balance.settlementsPaidPaise, settlementsReceivedPaise: balance.settlementsReceivedPaise,
+              pendingIncomingPaise: balance.pendingIncomingPaise, pendingOutgoingPaise: balance.pendingOutgoingPaise };
+          });
+          for (const balance of financeByIdentity.values()) workspaceMembers.push({
+            userId: balance.userId, guestMemberId: balance.guestMemberId, fullName: balance.fullName, email: balance.email ?? '',
+            upiId: balance.upiId ?? null, avatarUrl: balance.avatarUrl ?? null, role: balance.role, isGuest: balance.kind === 'guest',
+            joinedAt: balance.joinedAt, paidPaise: balance.paidPaise, owedPaise: balance.owedPaise, netPaise: balance.netPaise,
+            settlementsPaidPaise: balance.settlementsPaidPaise, settlementsReceivedPaise: balance.settlementsReceivedPaise,
+            pendingIncomingPaise: balance.pendingIncomingPaise, pendingOutgoingPaise: balance.pendingOutgoingPaise,
+          } as WorkspaceMember);
+          const groupName = res.group.name;
+          workspace = {
+            ...res,
+            group: { ...res.group, financeMode: 'canonical', totalExpenditurePaise: finance.totalExpenditurePaise, confirmedSettledPaise: finance.confirmedSettledPaise },
+            members: workspaceMembers,
+            transfers: finance.transfers.map((transfer: any) => ({ groupId, groupName, fromUserId: transfer.from.userId, fromGuestMemberId: transfer.from.guestMemberId,
+              fromName: transfer.from.name, toUserId: transfer.to.userId, toGuestMemberId: transfer.to.guestMemberId, toName: transfer.to.name,
+              toUpiId: transfer.to.upiId ?? null, amountPaise: transfer.amountPaise,
+              payer: transfer.from.kind === 'member' ? { kind: 'member', userId: transfer.from.userId } : { kind: 'guest', guestMemberId: transfer.from.guestMemberId },
+              receiver: transfer.to.kind === 'member' ? { kind: 'member', userId: transfer.to.userId } : { kind: 'guest', guestMemberId: transfer.to.guestMemberId }, canonical:true })),
+            expenses: finance.expenses.map((expense: any) => ({ ...expense, id: expense.canonicalId, group_id: groupId, group_name: groupName,
+              paid_by_user_id: expense.paidBy.userId, paid_by_guest_member_id: expense.paidBy.guestMemberId, payer_name: expense.payerName,
+              created_by_user_id: expense.created_by_user_id, creator_name: expense.creator_name ?? '', participantCount: expense.shares?.length ?? 0,
+              myOwedPaise: (expense.shares??[]).find((share:any)=>Number(share.canonical_user_id)===currentUser.id)?.owed_paise??0, version: expense.version })),
+            settlements: finance.settlements.map((settlement: any) => ({ ...settlement, id: settlement.canonicalId, group_id: groupId, group_name: groupName,
+              payer_user_id: settlement.payer.userId, payer_guest_member_id: settlement.payer.guestMemberId, payer_name: settlement.payerName,
+              receiver_user_id: settlement.receiver.userId, receiver_guest_member_id: settlement.receiver.guestMemberId, receiver_name: settlement.receiverName,
+              receiver_upi_id: settlement.recipient_upi_id_snapshot ?? null, reference_code: settlement.reference_code ?? '', notes: settlement.notes ?? '', canonical:true })),
+          };
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== 'CANONICAL_FINANCE_NOT_READY') throw error;
+          workspace = { ...res, group: { ...res.group, financeMode: 'legacy' } };
+        }
+        setGroup(workspace.group);
+        setEditName(workspace.group.name);
+        setEditDesc(workspace.group.description);
+        setMembers(workspace.members);
+        setTransfers(workspace.transfers);
+        setExpenses(workspace.expenses);
         setInvitations(res.invitations);
-        setSmtpConfigured(Boolean(res.smtpConfigured));
-        setSmsConfigured(Boolean(res.smsConfigured));
+        setInvitationEvents(res.invitationEvents ?? []);
         if (res.activeInviteUrl) {
           setInviteUrl(res.activeInviteUrl);
         } else {
@@ -143,7 +179,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
           setInviteUrl(activeInv?.inviteUrl ?? '');
         }
         setActivities(res.activities);
-        setSettlements(res.settlements);
+        setSettlements(workspace.settlements);
       })
       .catch((err) => onToast(err instanceof Error ? err.message : 'Unable to load group', 'error'))
       .finally(() => setLoading(false));
@@ -166,17 +202,22 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
     return () => { cancelled = true; };
   }, [tab, inviteChannel, inviteUrl, qrSourceUrl]);
 
-  const handleGenerateShareInvite = async (channel: 'qr' | 'link', reuseExisting = false) => {
+  const handleGenerateShareInvite = async (channel: 'qr' | 'whatsapp', reuseExisting = false) => {
+    const whatsappWindow = channel === 'whatsapp' ? window.open('about:blank', '_blank') : null;
     setInviteBusy(true);
     if (!reuseExisting) setLastInviteFeedback(null);
     try {
       const res = await apiRequest<{
+        invitationId: number;
         inviteUrl: string;
         whatsappShareUrl: string;
         deliveryStatus: string;
       }>(`/api/groups/${groupId}/invitations`, {
         method: 'POST',
         body: JSON.stringify({ channel, reuseExisting, expiresInDays: 14 }),
+      });
+      await apiRequest(`/api/groups/${groupId}/invitations/${res.invitationId}/events`, {
+        method: 'POST', body: JSON.stringify({ eventType: 'link_generated' }),
       });
       setInviteUrl(res.inviteUrl);
       setInviteQr(null);
@@ -193,13 +234,28 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
           whatsappShareUrl: res.whatsappShareUrl,
           deliveryStatus: res.deliveryStatus,
         });
-        onToast(
-          channel === 'qr' ? 'Fresh QR invite code generated.' : 'Fresh shareable invite link generated.',
-          'success'
-        );
+        if (channel === 'whatsapp') {
+          onToast('WhatsApp share handoff started. Choose recipients in WhatsApp.', 'success');
+          if (whatsappWindow) {
+            whatsappWindow.location.href = res.whatsappShareUrl;
+            void apiRequest(`/api/groups/${groupId}/invitations/${res.invitationId}/events`, {
+              method: 'POST', keepalive: true, timeoutMs: 0,
+              body: JSON.stringify({ eventType: 'whatsapp_share_initiated', handoffInitiated: true, eventKey: crypto.randomUUID() }),
+            }).catch(() => undefined);
+          } else {
+            window.location.href = res.whatsappShareUrl;
+            void apiRequest(`/api/groups/${groupId}/invitations/${res.invitationId}/events`, {
+              method: 'POST', keepalive: true, timeoutMs: 0,
+              body: JSON.stringify({ eventType: 'whatsapp_share_initiated', handoffInitiated: true, eventKey: crypto.randomUUID() }),
+            }).catch(() => undefined);
+          }
+        } else {
+          onToast('Fresh QR invite code generated.', 'success');
+        }
       }
       loadWorkspace();
     } catch (err) {
+      whatsappWindow?.close();
       onToast(err instanceof Error ? err.message : 'Failed to create invite', 'error');
     } finally {
       setInviteBusy(false);
@@ -209,145 +265,31 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
   useEffect(() => {
     if (tab === 'members' && !loading && group?.id === groupId && !inviteUrl && !inviteBusy && autoLinkAttemptedForGroup !== groupId) {
       setAutoLinkAttemptedForGroup(groupId);
-      handleGenerateShareInvite('link', true);
+      handleGenerateShareInvite('qr', true);
     }
   }, [tab, group?.id, groupId, loading, inviteUrl, inviteBusy, autoLinkAttemptedForGroup]);
-
-  const handleEmailInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const recipients = inviteEmail.split(/[\s,;]+/).map((email) => email.trim()).filter(Boolean);
-    if (!recipients.length) return;
-    if (recipients.length > 5) { onToast('Send invitations to no more than 5 addresses at a time.', 'error'); return; }
-    const requestKey = recipients.map((email) => email.toLowerCase()).join(',');
-    const requestId = emailRequest?.key === requestKey ? emailRequest.id : crypto.randomUUID().replaceAll('-', '');
-    if (emailRequest?.key !== requestKey) setEmailRequest({ key: requestKey, id: requestId });
-    setInviteBusy(true);
-    setLastInviteFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        sentCount: number;
-        failedIndexes: number[];
-        results: Array<{ index: number; ok: boolean; error?: string }>;
-      }>(`/api/groups/${groupId}/invitations/email`, {
-        method: 'POST',
-        body: JSON.stringify({ recipients, requestId }),
-      });
-      loadWorkspace();
-      if (res.ok) {
-        setInviteEmail('');
-        setEmailRequest(null);
-        onToast(`Invitation email sent to ${res.sentCount} recipient${res.sentCount === 1 ? '' : 's'}.`, 'success');
-      } else {
-        const failed = (res.failedIndexes ?? []).map((index) => recipients[index]).filter(Boolean);
-        onToast(`Email sent to ${res.sentCount}; failed for ${failed.join(', ') || 'one or more recipients'}. Check the addresses and delivery status before retrying.`, 'error');
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not create email invitation', 'error');
-    } finally {
-      setInviteBusy(false);
-    }
-  };
-
-  const handlePhoneInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = invitePhone.trim();
-    if (!raw) return;
-    const combinedPhone = raw.startsWith('+') ? raw : `${phoneCountryCode} ${raw}`;
-    setInviteBusy(true);
-    setLastInviteFeedback(null);
-    try {
-      const res = await apiRequest<{
-        inviteUrl: string;
-        whatsappShareUrl: string;
-        smsShareUrl: string;
-        hasExistingAccount: boolean;
-        smsSent: boolean;
-        deliveryMode: string;
-        deliveryStatus: string;
-        deliveryError?: string | null;
-      }>(`/api/groups/${groupId}/invitations`, {
-        method: 'POST',
-        body: JSON.stringify({
-          channel: 'phone',
-          inviteePhone: combinedPhone,
-          deliveryMode: phoneDeliveryMode,
-          expiresInDays: 14,
-        }),
-      });
-      setInvitePhone('');
-      const smsDelivered = phoneDeliveryMode === 'sms' && Boolean(res.smsSent);
-      setLastInviteFeedback({
-        channel: 'phone',
-        deliveryMode: res.deliveryMode,
-        inviteUrl: res.inviteUrl,
-        whatsappShareUrl: res.whatsappShareUrl,
-        smsShareUrl: res.smsShareUrl,
-        deliveryStatus: smsDelivered ? 'sent' : 'manual_share',
-        deliveryError: smsDelivered ? res.deliveryError : null,
-        hasExistingAccount: res.hasExistingAccount,
-      });
-      loadWorkspace();
-      if (smsDelivered) {
-        onToast('SMS invitation sent successfully.', 'success');
-      } else {
-        onToast(phoneDeliveryMode === 'sms' ? 'Opening your SMS app with the invitation ready.' : 'Opening WhatsApp with the invitation ready.', 'success');
-        const appUrl = phoneDeliveryMode === 'sms' ? res.smsShareUrl : res.whatsappShareUrl;
-        if (appUrl) window.location.href = appUrl;
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not create phone invitation', 'error');
-    } finally {
-      setInviteBusy(false);
-    }
-  };
 
   const handleResendInvite = async (inviteId: number) => {
     try {
       const invitation = invitations.find((item) => item.id === inviteId);
-      if (invitation?.channel === 'email' && invitation.invitee_email) {
-        const delivery = await apiRequest<{ ok: boolean; sentCount: number }>(`/api/groups/${groupId}/invitations/email`, {
-          method: 'POST',
-          body: JSON.stringify({ recipients: [invitation.invitee_email], requestId: crypto.randomUUID().replaceAll('-', '') }),
-        });
-        onToast(delivery.ok ? 'Invitation email sent successfully.' : 'Email delivery failed or could not be confirmed. Check delivery status before retrying.', delivery.ok ? 'success' : 'error');
-        loadWorkspace();
+      if (invitation?.invitee_email || invitation?.invitee_phone) {
+        onToast('This older targeted invitation cannot be resent. Create a new QR or WhatsApp invitation; its history is preserved.', 'error');
         return;
       }
-      const res = await apiRequest<{
-        ok?: boolean;
-        sentCount?: number;
-        failedIndexes?: number[];
-        emailDelivered?: boolean;
-        smsDelivered?: boolean;
-        deliveryError: string | null;
-        emailShareUrl?: string;
-        whatsappShareUrl?: string;
-        smsShareUrl?: string;
-        inviteUrl?: string;
-      }>(`/api/groups/${groupId}/invitations/${inviteId}/resend`, { method: 'POST' });
-      if (invitation?.channel === 'email') {
-        if (res.ok) onToast(`Invitation email sent to ${res.sentCount ?? 1} recipient${res.sentCount === 1 ? '' : 's'}.`, 'success');
-        else if (res.ok === false) onToast('Email delivery failed or could not be confirmed. Check delivery status before retrying.', 'error');
-        else if (res.emailDelivered) onToast('Invitation email sent successfully.', 'success');
-        else {
-          const message = `Hello,\n\n${currentUser.fullName} has invited you to join the "${group?.name ?? 'group'}" group on SettleUp.\n\nOpen this secure invitation link to view the group and accept:\n${res.inviteUrl}\n\nRegards,\n${currentUser.fullName}`;
-          const emailUrl = res.emailShareUrl || `mailto:${invitation.invitee_email ?? ''}?subject=${encodeURIComponent(`Invitation to join ${group?.name ?? 'SettleUp'} on SettleUp`)}&body=${encodeURIComponent(message)}`;
-          onToast('Opening your email app with the invitation ready.', 'success');
-          window.location.href = emailUrl;
-        }
-      } else if (invitation?.channel === 'phone' && res.smsDelivered) {
-        onToast('SMS invitation sent successfully.', 'success');
-      } else {
-        onToast('Opening WhatsApp with the invitation ready.', 'success');
-        if (res.whatsappShareUrl) window.location.href = res.whatsappShareUrl;
-      }
+      const res = await apiRequest<{ inviteUrl: string; whatsappShareUrl: string }>(
+        `/api/groups/${groupId}/invitations/${inviteId}/resend`, { method: 'POST' }
+      );
+      onToast('Starting the WhatsApp share handoff.', 'success');
+      window.location.href = res.whatsappShareUrl;
+      void apiRequest(`/api/groups/${groupId}/invitations/${inviteId}/events`, {
+        method: 'POST', keepalive: true, timeoutMs: 0,
+        body: JSON.stringify({ eventType: 'whatsapp_share_initiated', handoffInitiated: true, eventKey: crypto.randomUUID() }),
+      }).catch(() => undefined);
       loadWorkspace();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Resend failed', 'error');
     }
   };
-
   const handleRemoveMember = async (memberId: number, name: string) => {
     try {
       await apiRequest(`/api/groups/${groupId}/members/${memberId}`, { method: 'DELETE' });
@@ -484,17 +426,16 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                 {formatINR(group.confirmedSettledPaise)}
               </p>
             </div>
-            {(() => {
-              const myBalanceDisplay = formatBalanceDisplay(myBalance);
-              return (
-                <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs text-slate-500">Your Net Group Balance</p>
-                  <p className={`font-mono-num text-2xl font-bold mt-1 ${myBalanceDisplay.toneClass}`}>
-                    {myBalanceDisplay.text}
-                  </p>
-                </div>
-              );
-            })()}
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs text-slate-500">Your Net Group Balance</p>
+              <p
+                className={`font-mono-num text-2xl font-bold mt-1 ${
+                  myBalance > 0 ? 'text-[#065F46]' : myBalance < 0 ? 'text-[#B91C1C]' : 'text-slate-900'
+                }`}
+              >
+                {myBalance > 0 ? `+${formatINR(myBalance)}` : formatINR(myBalance)}
+              </p>
+            </div>
           </div>
 
           {members.length <= 1 && (
@@ -502,7 +443,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               <div>
                 <p className="text-sm font-semibold text-slate-900">Ready to invite your friends?</p>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Add members in seconds via Email, Phone Number (WhatsApp / SMS), Invite Link, or QR Code.
+                  Invite members with a QR code or by sharing through WhatsApp.
                 </p>
               </div>
               <button
@@ -533,7 +474,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {members.map((m) => (
-                    <tr key={m.userId} className="h-11">
+                    <tr key={m.isGuest ? `guest-${m.guestMemberId}` : `user-${m.userId}`} className="h-11">
                       <td className="py-2">
                         <div className="flex items-center gap-2.5">
                           <UserAvatar name={m.fullName} avatarUrl={m.avatarUrl} size="sm" />
@@ -547,14 +488,13 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       <td className="py-2 text-right font-mono-num text-slate-500">
                         {formatINR(m.settlementsPaidPaise - m.settlementsReceivedPaise)}
                       </td>
-                      {(() => {
-                        const memberDisplay = formatBalanceDisplay(m.netPaise);
-                        return (
-                          <td className={`py-2 text-right font-mono-num font-semibold whitespace-nowrap ${memberDisplay.toneClass}`}>
-                            {memberDisplay.text}
-                          </td>
-                        );
-                      })()}
+                      <td
+                        className={`py-2 text-right font-mono-num font-semibold ${
+                          m.netPaise > 0 ? 'text-[#065F46]' : m.netPaise < 0 ? 'text-[#B91C1C]' : 'text-slate-500'
+                        }`}
+                      >
+                        {m.netPaise > 0 ? `+${formatINR(m.netPaise)}` : formatINR(m.netPaise)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -584,7 +524,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               {expenses.map((exp) => (
                 <div
                   key={exp.id}
-                  onClick={() => onNavigate('/expenses', { expenseId: exp.id })}
+                  onClick={() => onNavigate('/expenses', { expenseId: exp.id, groupId })}
                   className="py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 -mx-2 px-2 rounded-lg cursor-pointer"
                 >
                   <div>
@@ -623,7 +563,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
 
             <div className="divide-y divide-slate-100">
               {members.map((m) => (
-                <div key={m.userId} className="py-3 flex items-center justify-between gap-3">
+                <div key={m.isGuest ? `guest-${m.guestMemberId}` : `user-${m.userId}`} className="py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <UserAvatar name={m.fullName} avatarUrl={m.avatarUrl} />
                     <div className="min-w-0">
@@ -633,10 +573,11 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       <p className="text-xs text-slate-500 truncate">
                         {m.isGuest || m.role === 'guest' ? 'Guest · Read only' : `${m.email} · ${m.role === 'admin' ? 'Admin' : 'Member'}`}
                       </p>
+                      {m.joinedAt && <p className="text-[11px] text-slate-400">Joined {new Date(m.joinedAt.includes('T') ? m.joinedAt : `${m.joinedAt.replace(' ', 'T')}Z`).toLocaleString()}</p>}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {group.myRole === 'admin' && m.userId !== currentUser.id && m.role !== 'guest' && !m.isGuest && (
+                    {group.myRole === 'admin' && m.userId !== null && m.userId !== currentUser.id && m.role !== 'guest' && !m.isGuest && (
                       <>
                         <button
                           type="button"
@@ -654,7 +595,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleRemoveMember(m.userId, m.fullName)}
+                          onClick={() => m.userId !== null && handleRemoveMember(m.userId, m.fullName)}
                           className="text-xs px-2 py-1 text-red-700 hover:bg-red-50 rounded cursor-pointer"
                           title="Remove member (requires ₹0 balance)"
                         >
@@ -676,12 +617,10 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               </p>
             </div>
 
-            {/* Four invitation methods: Email, WhatsApp, SMS, and QR Code */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl text-xs font-semibold">
+            {/* The available invite methods are WhatsApp and QR. */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl text-xs font-semibold">
               {[
-                { id: 'email', label: 'Email', icon: Mail },
                 { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
-                { id: 'sms', label: 'SMS', icon: Phone },
                 { id: 'qr', label: 'QR Code', icon: QrCode },
               ].map((opt) => {
                 const Icon = opt.icon;
@@ -690,7 +629,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => { setInviteChannel(opt.id as typeof inviteChannel); if (opt.id === 'whatsapp' || opt.id === 'sms') setPhoneDeliveryMode(opt.id); }}
+                    onClick={() => setInviteChannel(opt.id as typeof inviteChannel)}
                     className={`py-2 px-2 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                       active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -702,91 +641,15 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               })}
             </div>
 
-            {/* Method 1: Email Invitation */}
-            {inviteChannel === 'email' && (
-              <div className="space-y-3">
-                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
-                  Send a secure invitation through the configured SettleUp email service. Messages are sent individually; Gmail sending limits apply.
-                </p>
-                <form onSubmit={handleEmailInvite} className="space-y-2.5">
-                  <label htmlFor="invite-email-input" className="block text-xs font-medium text-slate-700">
-                    Recipient Email Addresses (up to 5)
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <textarea
-                      id="invite-email-input"
-                      rows={3}
-                      value={inviteEmail}
-                      onChange={(e) => setInviteEmail(e.target.value)}
-                      placeholder="Enter one or more addresses, separated by commas or spaces"
-                      className="flex-1 px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:border-[#065F46] focus:outline-none"
-                      required
-                    />
-                    <button
-                      type="submit"
-                      disabled={inviteBusy}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-60"
-                    >
-                      {inviteBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                      <span>Send Invitation</span>
-                    </button>
-                  </div>
-                </form>
+            {inviteChannel === 'whatsapp' && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-3">
+                <p className="text-sm font-semibold text-slate-900">Share with your WhatsApp contacts</p>
+                <p className="text-xs leading-relaxed text-slate-600">We’ll prepare a secure group invitation link and a message with the group name. WhatsApp lets you choose the recipients. SettleUp does not receive delivery or read confirmations.</p>
+                <button type="button" disabled={inviteBusy} onClick={() => handleGenerateShareInvite('whatsapp')} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#065F46] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"><MessageCircle className="h-4 w-4"/>{inviteBusy ? 'Preparing invitation…' : 'Continue to WhatsApp'}</button>
               </div>
             )}
 
-            {/* WhatsApp or SMS invitation */}
-            {(inviteChannel === 'whatsapp' || inviteChannel === 'sms') && (
-              <div className="space-y-3">
-                <form onSubmit={handlePhoneInvite} className="space-y-3">
-                  <div>
-                    <label htmlFor="invite-phone-input" className="block text-xs font-medium text-slate-700 mb-1">
-                      {inviteChannel === 'whatsapp' ? 'WhatsApp Number (with Country Code)' : 'Mobile Number (with Country Code)'}
-                    </label>
-                    <div className="flex gap-2">
-                      <select
-                        aria-label="Country code"
-                        value={phoneCountryCode}
-                        onChange={(e) => setPhoneCountryCode(e.target.value)}
-                        className="px-2.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                      >
-                        <option value="+91">+91 (IN)</option>
-                        <option value="+1">+1 (US/CA)</option>
-                        <option value="+44">+44 (UK)</option>
-                        <option value="+971">+971 (UAE)</option>
-                        <option value="+65">+65 (SG)</option>
-                        <option value="+61">+61 (AU)</option>
-                      </select>
-                      <input
-                        id="invite-phone-input"
-                        type="tel"
-                        value={invitePhone}
-                        onChange={(e) => setInvitePhone(e.target.value)}
-                        placeholder="Enter mobile number"
-                        className="flex-1 px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:border-[#065F46] focus:outline-none"
-                        required
-                      />
-                    </div>
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      Include country code or pick one on the left.
-                    </p>
-                  </div>
-
-
-
-                  <button
-                    type="submit"
-                    disabled={inviteBusy}
-                    className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  >
-                    {inviteBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                    <span>{phoneDeliveryMode === 'whatsapp' ? 'Continue to WhatsApp' : 'Open SMS App'}</span>
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {/* Method 4: QR Code */}
+            {/* QR invitation */}
             {inviteChannel === 'qr' && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -819,18 +682,6 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       >
                         <Download className="w-3.5 h-3.5" /> Save QR PNG
                       </a>
-                      {inviteUrl && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(inviteUrl);
-                            onToast('Invite link copied to clipboard.', 'success');
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg cursor-pointer"
-                        >
-                          <Copy className="w-3.5 h-3.5" /> Copy Link
-                        </button>
-                      )}
                       {onOpenQrScanner && (
                         <button
                           type="button"
@@ -856,89 +707,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               </div>
             )}
 
-            {/* Shareable Group Invitation - always available below the four invitation methods */}
-            <div className="space-y-3 border-t border-slate-200 pt-5">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">Shareable Group Invitation</h3>
-                <p className="mt-1 text-xs text-slate-500">Create a secure invitation link that you can copy and send wherever you like.</p>
-              </div>
-              {inviteUrl ? (
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input type="text" readOnly value={inviteUrl} aria-label="Shareable group invitation link" className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-mono-num" />
-                  <button type="button" onClick={() => { navigator.clipboard.writeText(inviteUrl); onToast('Invitation link copied to clipboard.', 'success'); }} className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white"><Copy className="h-3.5 w-3.5"/> Copy Link</button>
-                  <button type="button" disabled={inviteBusy} onClick={() => handleGenerateShareInvite('link', false)} className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50">Generate New Link</button>
-                </div>
-              ) : (
-                <button type="button" disabled={inviteBusy} onClick={() => handleGenerateShareInvite('link', false)} className="w-full rounded-xl border border-dashed border-slate-300 py-4 text-sm font-semibold text-[#065F46] disabled:opacity-50">{inviteBusy ? 'Creating secure link…' : 'Generate Invitation Link'}</button>
-              )}
-            </div>
-
-            {/* Honest Feedback Card after creating invite */}
-            {lastInviteFeedback && (
-              <div className="p-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-900">
-                    Invitation Ready ({lastInviteFeedback.channel.toUpperCase()})
-                  </span>
-                  <span
-                    className={`font-semibold ${
-                      lastInviteFeedback.deliveryStatus === 'sent'
-                        ? 'text-[#065F46]'
-                        : lastInviteFeedback.deliveryStatus === 'failed' || lastInviteFeedback.deliveryStatus === 'not_configured'
-                        ? 'text-amber-700'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    {lastInviteFeedback.deliveryStatus === 'sent'
-                      ? 'Delivered'
-                      : lastInviteFeedback.deliveryStatus === 'manual_share' || lastInviteFeedback.deliveryStatus === 'not_configured'
-                      ? (lastInviteFeedback.channel === 'email' || lastInviteFeedback.channel === 'phone' ? 'Ready to send from your app' : 'Invitation ready')
-                      : lastInviteFeedback.deliveryStatus === 'failed'
-                      ? 'Delivery Failed — Share Manually'
-                      : 'Ready to Share'}
-                  </span>
-                </div>
-                {lastInviteFeedback.deliveryError && (
-                  <p className="text-amber-800 leading-relaxed">{lastInviteFeedback.deliveryError}</p>
-                )}
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(lastInviteFeedback.inviteUrl);
-                      onToast('Invite link copied.', 'success');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-900 text-white rounded font-semibold cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" /> Copy Link
-                  </button>
-                  {lastInviteFeedback.emailShareUrl && lastInviteFeedback.deliveryStatus !== 'sent' && (
-                    <a href={lastInviteFeedback.emailShareUrl} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white font-semibold text-slate-800">
-                      <Mail className="h-3 w-3" /> Open Email App
-                    </a>
-                  )}
-                  {!(lastInviteFeedback.channel === 'phone' && lastInviteFeedback.deliveryMode === 'sms' && lastInviteFeedback.deliveryStatus === 'sent') && <a
-                    href={lastInviteFeedback.whatsappShareUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#065F46] text-white rounded font-semibold"
-                  >
-                    <MessageCircle className="w-3 h-3" /> Send via WhatsApp
-                  </a>}
-                  {lastInviteFeedback.smsShareUrl && lastInviteFeedback.deliveryStatus !== 'sent' && (
-                    <a
-                      href={lastInviteFeedback.smsShareUrl}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-slate-300 text-slate-800 rounded font-semibold hover:bg-slate-50"
-                    >
-                      <Phone className="w-3 h-3 text-[#065F46]" /> Open SMS App
-                    </a>
-                  )}
-
-                </div>
-              </div>
-            )}
-
-            {/* Invitation History with Status Badges, Copy, Resend & Revoke */}
+            {/* Invitation History with Status Badges and Revoke */}
             {invitations.length > 0 && (
               <div className="pt-3 border-t border-slate-200 space-y-2.5">
                 <p className="text-xs font-semibold text-slate-700">Invitations ({invitations.length})</p>
@@ -959,7 +728,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                           <div className="flex items-center gap-2">
                             <p className="font-medium text-slate-800 truncate">
                               <Link2 className="w-3 h-3 inline mr-1 text-slate-400" />
-                              {inv.invitee_email || inv.invitee_phone || `${inv.channel.toUpperCase()} Invite Link`}
+                              {inv.invitee_email || inv.invitee_phone || (inv.channel === 'link' ? 'Legacy link invitation' : `${inv.channel.toUpperCase()} invitation`)}
                             </p>
                             <span className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border capitalize shrink-0 ${statusBadge}`}>
                               {inv.status}
@@ -967,29 +736,18 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                           </div>
                           <p className="text-[11px] text-slate-500 mt-0.5">
                             Method: <span className="capitalize">{inv.channel}</span> · Uses {inv.use_count}/{inv.max_uses}
-                            {(inv.channel === 'email' || inv.channel === 'phone' || inv.channel === 'whatsapp') && ` · Delivery: ${inv.delivery_status}`}
+                            {(inv.channel === 'email' || inv.channel === 'phone') && ` · Legacy delivery: ${inv.delivery_status}`}
+                            {inv.channel === 'whatsapp' && ' · Share link prepared'}
                           </p>
                         </div>
                         <div className="flex items-center gap-2.5 shrink-0">
-                          {inv.status === 'pending' && inv.inviteUrl && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(inv.inviteUrl!);
-                                onToast('Invitation link copied.', 'success');
-                              }}
-                              className="text-slate-700 hover:underline cursor-pointer"
-                            >
-                              Copy Link
-                            </button>
-                          )}
-                          {inv.status === 'pending' && (inv.invitee_email || inv.invitee_phone) && (
+                          {inv.status === 'pending' && !inv.invitee_email && !inv.invitee_phone && (
                             <button
                               type="button"
                               onClick={() => handleResendInvite(inv.id)}
-                              className="inline-flex items-center gap-0.5 text-[#065F46] hover:underline cursor-pointer"
+                              className="text-[#065F46] hover:underline cursor-pointer"
                             >
-                              <RefreshCw className="w-3 h-3" /> Resend
+                              Share via WhatsApp
                             </button>
                           )}
                           {inv.status === 'pending' && group.myRole === 'admin' && (
@@ -1011,6 +769,22 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              </div>
+            )}
+            {invitationEvents.length > 0 && (
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <p className="text-xs font-semibold text-slate-700">Invitation activity</p>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {invitationEvents.slice(0, 20).map((event) => (
+                    <p key={event.id} className="text-[11px] text-slate-600">
+                      <span className="font-medium text-slate-800">{event.actor_name || 'A participant'}</span>{' '}
+                      {event.event_type === 'link_generated' ? 'generated an invitation link' :
+                       event.event_type === 'whatsapp_share_initiated' ? 'started a WhatsApp share handoff' :
+                       event.event_type === 'accepted' ? 'accepted an invitation' : 'joined the group'}
+                      {' · '}{new Date(`${event.created_at.replace(' ', 'T')}Z`).toLocaleString()}
+                    </p>
+                  ))}
                 </div>
               </div>
             )}
@@ -1050,6 +824,9 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                             receiverUserId: t.toUserId,
                             receiverName: t.toName,
                             amountPaise: t.amountPaise,
+                            payer: t.payer,
+                            receiver: t.receiver,
+                            canonical: group.financeMode === 'canonical',
                           })
                         }
                         className="px-3 py-1.5 text-xs font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-md cursor-pointer"
@@ -1078,7 +855,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       <p className="text-xs text-slate-500">
                         {s.payment_method} {s.reference_code ? `· Ref ${s.reference_code}` : ''} ·{' '}
                         <span className={s.status === 'confirmed' ? 'text-[#065F46] font-medium' : 'text-amber-700 font-medium'}>
-                          {s.status === 'confirmed' ? 'Confirmed' : 'Awaiting Confirmation'}
+                          {s.status === 'confirmed' ? 'Confirmed' : s.status === 'recorded' ? 'Payment reported — awaiting confirmation' : 'Awaiting Confirmation'}
                         </span>
                       </p>
                     </div>
@@ -1086,11 +863,33 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
                       <span className="font-mono-num text-sm font-semibold text-slate-900">
                         {formatINR(s.amount_paise)}
                       </span>
-                      {s.status !== 'confirmed' && (s.receiver_user_id === currentUser.id || group.myRole === 'admin') && (
+                      {group.financeMode === 'canonical' && s.status === 'pending' && s.payer_user_id === currentUser.id && (
+                        <button type="button" onClick={async()=>{
+                          const paymentReference=window.prompt('Enter the UTR or transaction reference for the payment you made:')?.trim();
+                          if(!paymentReference)return;
+                          const scope=`canonical-settlement-report:${s.canonicalId??s.id}`;
+                          try{await apiRequest(`/api/group-finance/settlements/${s.canonicalId??s.id}/report`,{method:'POST',body:JSON.stringify({paymentReference,idempotencyKey:persistentIdempotencyKey(scope)})});
+                            clearPersistentIdempotencyKey(scope);onToast('Payment reported. The balance changes only after receipt is confirmed.','success');loadWorkspace();}
+                          catch(error){onToast(error instanceof Error?error.message:'Unable to report payment.','error');}
+                        }} className="px-2.5 py-1 text-xs font-semibold bg-slate-700 text-white rounded cursor-pointer">Report payment</button>
+                      )}
+                      {s.status !== 'confirmed' && (s.receiver_user_id === currentUser.id || (group.myRole === 'admin' && s.payer_guest_member_id != null && s.receiver_guest_member_id != null)) && (
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiRequest(`/api/balances/settlements/${s.id}/confirm`, { method: 'POST' });
+                            if (group.financeMode === 'canonical') {
+                              const evidenceReference = s.payer_guest_member_id != null && s.receiver_guest_member_id != null
+                                ? window.prompt('Enter the supporting evidence reference reviewed for this guest-to-guest payment:')?.trim()
+                                : undefined;
+                              if (s.payer_guest_member_id != null && s.receiver_guest_member_id != null && !evidenceReference) return;
+                              const scope=`canonical-settlement-confirm:${s.canonicalId??s.id}`;
+                              await apiRequest(`/api/group-finance/settlements/${s.canonicalId??s.id}/confirm`, { method: 'POST', body: JSON.stringify({
+                                idempotencyKey: persistentIdempotencyKey(scope), ...(evidenceReference ? { evidenceReference } : {}),
+                              }) });
+                              clearPersistentIdempotencyKey(scope);
+                            } else {
+                              await apiRequest(`/api/balances/settlements/${s.id}/confirm`, { method: 'POST' });
+                            }
                             onToast('Settlement confirmed.', 'success');
                             loadWorkspace();
                           }}

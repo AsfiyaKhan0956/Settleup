@@ -3,7 +3,9 @@ import QRCode from 'qrcode';
 import { db } from '../db.ts';
 import { computeGroupBalances, getMembership, requireAuth, type AuthedRequest } from '../middleware.ts';
 import { formatINR } from '../math.ts';
-import { isValidUpiVpa } from '../imageValidation.ts';
+import { assertLegacyFinanceWritable } from '../financeWriteControl.ts';
+import { createHash } from 'node:crypto';
+import { readCanonicalGroupFinance } from '../groupFinanceRead.ts';
 
 export const balancesRouter = Router();
 
@@ -12,12 +14,12 @@ balancesRouter.get('/overview', requireAuth, (req: AuthedRequest, res) => {
 
   const userGroups = db
     .prepare(`
-      SELECT g.id, g.name, g.category, g.cover_color
+      SELECT g.id, g.name, g.category, g.cover_color, gm.role AS my_role
       FROM groups g
       JOIN group_members gm ON gm.group_id = g.id
       WHERE gm.user_id = ? AND g.is_archived = 0
     `)
-    .all(userId) as Array<{ id: number; name: string; category: string; cover_color: string }>;
+    .all(userId) as Array<{ id: number; name: string; category: string; cover_color: string; my_role: string }>;
 
   let totalIOwePaise = 0;
   let totalOwedToMePaise = 0;
@@ -28,16 +30,29 @@ balancesRouter.get('/overview', requireAuth, (req: AuthedRequest, res) => {
   const suggestedTransfers: Array<{
     groupId: number;
     groupName: string;
-    fromUserId: number;
+    fromUserId: number | null;
+    fromGuestMemberId?: number | null;
     fromName: string;
-    toUserId: number;
+    toUserId: number | null;
+    toGuestMemberId?: number | null;
     toName: string;
     toUpiId: string | null;
     amountPaise: number;
+    payer?: any;
+    receiver?: any;
   }> = [];
+  const canonicalGroups = new Map<number, ReturnType<typeof readCanonicalGroupFinance>>();
 
   for (const g of userGroups) {
-    const { members, transfers, totalExpenditurePaise, confirmedSettledPaise } = computeGroupBalances(g.id);
+    const ready=db.prepare(`SELECT 1 FROM group_finance_write_control c JOIN group_finance_backfill_state b ON b.group_id=c.group_id
+      WHERE c.group_id=? AND c.phase='canonical' AND c.settlement_mode='canonical' AND c.balances_ready=1 AND b.status='ready'`).get(g.id);
+    const finance=ready?readCanonicalGroupFinance(g.id):null;
+    if(finance)canonicalGroups.set(g.id,finance);
+    const { members, transfers, totalExpenditurePaise, confirmedSettledPaise } = finance
+      ? {members:finance.members,transfers:finance.transfers.map((t:any)=>({fromUserId:t.from.userId,fromGuestMemberId:t.from.guestMemberId,fromName:t.from.name,
+        toUserId:t.to.userId,toGuestMemberId:t.to.guestMemberId,toName:t.to.name,toUpiId:t.to.upiId??null,amountPaise:t.amountPaise,payer:t.from,receiver:t.to,canonical:true})),
+        totalExpenditurePaise:finance.totalExpenditurePaise,confirmedSettledPaise:finance.confirmedSettledPaise}
+      : computeGroupBalances(g.id);
     const me = members.find((m) => m.userId === userId);
     const myNet = me?.netPaise ?? 0;
 
@@ -51,6 +66,8 @@ balancesRouter.get('/overview', requireAuth, (req: AuthedRequest, res) => {
       groupName: g.name,
       category: g.category,
       coverColor: g.cover_color,
+      canonical: Boolean(finance),
+      myRole: g.my_role,
       totalExpenditurePaise,
       confirmedSettledPaise,
       myPaidPaise: me?.paidPaise ?? 0,
@@ -80,6 +97,8 @@ balancesRouter.get('/overview', requireAuth, (req: AuthedRequest, res) => {
       JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ?
       JOIN users p ON p.id = s.payer_user_id
       JOIN users r ON r.id = s.receiver_user_id
+      WHERE NOT EXISTS(SELECT 1 FROM group_finance_write_control c JOIN group_finance_backfill_state b ON b.group_id=c.group_id
+        WHERE c.group_id=s.group_id AND c.phase='canonical' AND c.settlement_mode='canonical' AND c.balances_ready=1 AND b.status='ready')
       ORDER BY s.created_at DESC, s.id DESC
     `)
     .all(userId) as Array<{
@@ -99,6 +118,20 @@ balancesRouter.get('/overview', requireAuth, (req: AuthedRequest, res) => {
     created_at: string;
     confirmed_at: string | null;
   }>;
+  for(const [groupId,finance] of canonicalGroups){
+    const groupRow=userGroups.find(group=>group.id===groupId);
+    const groupName=groupRow?.name??'';
+    for(const settlement of finance.settlements){
+      const stored=settlement as any;
+      settlements.push({id:settlement.canonicalId,group_id:groupId,group_name:groupName,payer_user_id:settlement.payer.userId,payer_guest_member_id:settlement.payer.guestMemberId,
+        payer_name:settlement.payerName,receiver_user_id:settlement.receiver.userId,receiver_guest_member_id:settlement.receiver.guestMemberId,receiver_name:settlement.receiverName,
+        receiver_upi_id:stored.recipient_upi_id_snapshot??null,amount_paise:settlement.amount_paise,payment_method:stored.payment_method,
+        reference_code:stored.reference_code??stored.legacyDetails?.source_legacy_reference_code??'',upi_uri:stored.legacyDetails?.source_legacy_upi_uri??'',
+        status:settlement.status,notes:stored.notes??'',created_at:stored.created_at,confirmed_at:stored.confirmed_at??stored.legacyDetails?.source_legacy_confirmed_at??null,
+        confirmationProvenance:settlement.confirmationProvenance,canonical:true,
+        canAdminVerify:groupRow?.my_role==='admin'&&settlement.payer.guestMemberId!=null&&settlement.receiver.guestMemberId!=null} as any);
+    }
+  }
 
   const pendingSettlementsCount = settlements.filter(
     (s) => s.status !== 'confirmed' && (s.payer_user_id === userId || s.receiver_user_id === userId)
@@ -136,6 +169,13 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
+  const writeControl=db.prepare("SELECT phase,settlement_mode FROM group_finance_write_control WHERE group_id=?")
+    .get(gId) as {phase:string;settlement_mode:string}|undefined;
+  if(writeControl?.phase!=="legacy"||writeControl.settlement_mode!=="legacy"){
+    res.status(409).json({error:"This group's settlement path is not in legacy mode; use its coordinated settlement flow."});
+    return;
+  }
+
   if (amt <= 0) {
     res.status(400).json({ error: 'Settlement amount must be greater than ₹0.' });
     return;
@@ -150,28 +190,13 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
-  const configuredUpi = (receiver.upi_id ?? '').trim();
+  if(!receiver.upi_id){res.status(409).json({error:'The recipient has not configured a UPI ID.'});return;}
+  const upiVpa = receiver.upi_id;
   const amountRupees = (amt / 100).toFixed(2);
   const refTag = `SU-${gId}-${Date.now().toString().slice(-6)}`;
-
-  if (!isValidUpiVpa(configuredUpi)) {
-    res.json({
-      upiUri: null,
-      upiVpa: null,
-      hasConfiguredUpi: false,
-      receiverName: receiver.full_name,
-      amountPaise: amt,
-      amountRupees,
-      paymentReference: refTag,
-      qrDataUrl: null,
-      message: `${receiver.full_name} has not added a valid UPI ID in their profile yet. Payment QR generation is disabled until a valid UPI ID is saved.`,
-    });
-    return;
-  }
-
   const cleanNote = (note || `SettleUp ${refTag}`).slice(0, 50);
 
-  const upiUri = `upi://pay?pa=${encodeURIComponent(configuredUpi)}&pn=${encodeURIComponent(
+  const upiUri = `upi://pay?pa=${encodeURIComponent(upiVpa)}&pn=${encodeURIComponent(
     receiver.full_name
   )}&am=${amountRupees}&cu=INR&tn=${encodeURIComponent(cleanNote)}&tr=${encodeURIComponent(refTag)}`;
 
@@ -183,8 +208,8 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
 
   res.json({
     upiUri,
-    upiVpa: configuredUpi,
-    hasConfiguredUpi: true,
+    upiVpa,
+    hasConfiguredUpi: Boolean(receiver.upi_id),
     receiverName: receiver.full_name,
     amountPaise: amt,
     amountRupees,
@@ -195,7 +220,7 @@ balancesRouter.post('/upi-qr', requireAuth, async (req: AuthedRequest, res) => {
 
 balancesRouter.post('/settlements', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { groupId, payerUserId, receiverUserId, amountPaise, paymentMethod, referenceCode, notes, upiUri } =
+  const { groupId, payerUserId, receiverUserId, amountPaise, paymentMethod, referenceCode, notes, upiUri, idempotencyKey } =
     req.body as {
       groupId?: number;
       payerUserId?: number;
@@ -205,22 +230,24 @@ balancesRouter.post('/settlements', requireAuth, (req: AuthedRequest, res) => {
       referenceCode?: string;
       notes?: string;
       upiUri?: string;
+      idempotencyKey?: string;
     };
 
   const gId = Number(groupId);
   const pId = Number(payerUserId);
   const rId = Number(receiverUserId);
-  const amt = Math.round(Number(amountPaise ?? 0));
+  const amt = Number(amountPaise ?? 0);
 
   if (!getMembership(gId, userId) || !getMembership(gId, pId) || !getMembership(gId, rId)) {
     res.status(403).json({ error: 'All settlement participants must belong to the selected group.' });
     return;
   }
+  if(userId!==pId){res.status(403).json({error:'Only the payer can report a legacy settlement payment.'});return;}
   if (pId === rId) {
     res.status(400).json({ error: 'Payer and receiver cannot be the same person.' });
     return;
   }
-  if (amt <= 0) {
+  if (!Number.isSafeInteger(amt) || amt <= 0) {
     res.status(400).json({ error: 'Settlement amount must be greater than ₹0.' });
     return;
   }
@@ -228,20 +255,32 @@ balancesRouter.post('/settlements', requireAuth, (req: AuthedRequest, res) => {
   const payer = db.prepare('SELECT full_name FROM users WHERE id = ?').get(pId) as { full_name: string };
   const receiver = db.prepare('SELECT full_name FROM users WHERE id = ?').get(rId) as { full_name: string };
 
-  // Honest confirmation policy:
-  // - If the receiver logs the settlement directly ("I received this"), it can start as 'confirmed'.
-  // - If the payer logs it ("I paid via UPI/Cash"), it starts as 'recorded' until receiver confirms!
-  const initialStatus = userId === rId ? 'confirmed' : 'recorded';
-  const confirmedAt = initialStatus === 'confirmed' ? new Date().toISOString() : null;
-
-  const settlementId = db.transaction(() => {
-    const id = Number(
-      db
-        .prepare(`
+  const initialStatus = 'recorded';
+  const key=String(idempotencyKey??'').trim();
+  if(key.length<8||key.length>128){res.status(400).json({error:'A settlement idempotency key is required.'});return;}
+  const requestData={groupId:gId,payerId:pId,receiverId:rId,amountPaise:amt,paymentMethod:paymentMethod||'UPI',referenceCode:(referenceCode??'').trim(),notes:(notes??'').trim(),upiUri:(upiUri??'').trim(),status:initialStatus};
+  const requestHash=createHash('sha256').update(JSON.stringify(requestData)).digest('hex');
+  const settlementResult = db.transaction(() => {
+    assertLegacyFinanceWritable(gId);
+    const prior=db.prepare('SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?')
+      .get(gId,userId,key) as {request_hash:string;result_json:string|null}|undefined;
+    if(prior){
+      if(prior.request_hash!==requestHash)throw Object.assign(new Error('This settlement idempotency key was reused with different details.'),{status:409,code:'IDEMPOTENCY_CONFLICT'});
+      return {...JSON.parse(prior.result_json??'{}'),replayed:true};
+    }
+    const balances=computeGroupBalances(gId).members;
+    const payerBalance=balances.find((member)=>member.userId===pId);
+    const receiverBalance=balances.find((member)=>member.userId===rId);
+    const availablePaise=Math.max(0,Math.min(-(payerBalance?.netPaise??0)-(payerBalance?.pendingOutgoingPaise??0),
+      (receiverBalance?.netPaise??0)-(receiverBalance?.pendingIncomingPaise??0)));
+    if(amt>availablePaise)throw Object.assign(new Error('Settlement amount exceeds the remaining outstanding balance.'),{status:409,code:'SETTLEMENT_OVERPAYMENT'});
+    db.prepare(`INSERT INTO group_legacy_financial_operations(group_id,actor_user_id,idempotency_key,request_hash,operation_type,planned_settlement_id)
+      VALUES(?,?,?,?,'settlement_create',NULL)`).run(gId,userId,key,requestHash);
+    const inserted=db.prepare(`
           INSERT INTO settlements (
-            group_id, payer_user_id, receiver_user_id, amount_paise,
-            payment_method, reference_code, upi_uri, status, notes, created_by, confirmed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, group_id, payer_user_id, receiver_user_id, amount_paise,
+            payment_method, reference_code, upi_uri, status, notes, created_by, confirmed_at, idempotency_key
+          ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
         `)
         .run(
           gId,
@@ -254,9 +293,9 @@ balancesRouter.post('/settlements', requireAuth, (req: AuthedRequest, res) => {
           initialStatus,
           (notes ?? '').trim(),
           userId,
-          confirmedAt
-        ).lastInsertRowid
-    );
+          key
+        );
+    const id=Number(inserted.lastInsertRowid);
 
     db.prepare(`
       INSERT INTO activity_logs (group_id, user_id, action, entity_type, entity_id, summary)
@@ -264,33 +303,27 @@ balancesRouter.post('/settlements', requireAuth, (req: AuthedRequest, res) => {
     `).run(
       gId,
       userId,
-      initialStatus === 'confirmed' ? 'settlement_confirmed' : 'settlement_recorded',
+      'settlement_recorded',
       id,
-      `${payer.full_name} ${initialStatus === 'confirmed' ? 'settled' : 'recorded payment of'} ${formatINR(amt)} to ${receiver.full_name}`
+      `${payer.full_name} reported payment of ${formatINR(amt)} to ${receiver.full_name}`
     );
 
-    if (initialStatus === 'recorded') {
-      db.prepare(`
+    db.prepare(`
         INSERT INTO notifications (user_id, group_id, type, title, message, link_path)
         VALUES (?, ?, 'settlement_recorded', 'Confirm received payment', ?, '/settlements')
-      `).run(
+    `).run(
         rId,
         gId,
         `${payer.full_name} recorded a ${formatINR(amt)} ${paymentMethod || 'UPI'} payment${
           referenceCode ? ` (Ref: ${referenceCode.trim()})` : ''
         }. Please confirm once received.`
       );
-    } else {
-      db.prepare(`
-        INSERT INTO notifications (user_id, group_id, type, title, message, link_path)
-        VALUES (?, ?, 'settlement_confirmed', 'Settlement confirmed', ?, '/settlements')
-      `).run(pId, gId, `${receiver.full_name} confirmed your ${formatINR(amt)} settlement.`);
-    }
-
-    return id;
-  })();
-
-  res.status(201).json({ settlementId, status: initialStatus });
+    const result={settlementId:id,status:initialStatus};
+    db.prepare(`UPDATE group_legacy_financial_operations SET result_settlement_id=?,result_json=?,completed_at=datetime('now')
+      WHERE group_id=? AND actor_user_id=? AND idempotency_key=? AND request_hash=?`).run(id,JSON.stringify(result),gId,userId,key,requestHash);
+    return result;
+  }).immediate();
+  res.status(settlementResult.replayed?200:201).json(settlementResult);
 });
 
 balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest, res) => {
@@ -314,23 +347,9 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
   }
 
   const membership = getMembership(st.group_id, userId);
-  if (!membership) {
+  if (!membership || st.receiver_user_id !== userId) {
     res.status(403).json({
-      error: 'You do not belong to this group.',
-    });
-    return;
-  }
-
-  if (st.payer_user_id === userId) {
-    res.status(403).json({
-      error: 'The payer cannot confirm receipt of their own payment. Only the payment recipient may confirm receipt.',
-    });
-    return;
-  }
-
-  if (st.receiver_user_id !== userId) {
-    res.status(403).json({
-      error: 'Only the payment recipient can confirm receipt of this settlement.',
+      error: 'Only the payment recipient or a group admin can confirm receipt of this settlement.',
     });
     return;
   }
@@ -339,16 +358,24 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
     res.json({ ok: true, status: 'confirmed' });
     return;
   }
+  if(st.status!=='recorded'){res.status(409).json({error:'The payer must report payment before receipt can be confirmed.'});return;}
 
   const payer = db.prepare('SELECT full_name FROM users WHERE id = ?').get(st.payer_user_id) as {
     full_name: string;
   };
-  const actorName = req.user!.fullName;
+  const receiver = db.prepare('SELECT full_name FROM users WHERE id = ?').get(st.receiver_user_id) as {
+    full_name: string;
+  };
 
-  db.transaction(() => {
-    db.prepare("UPDATE settlements SET status = 'confirmed', confirmed_at = datetime('now') WHERE id = ?").run(
-      settlementId
-    );
+  const confirmed = db.transaction(() => {
+    assertLegacyFinanceWritable(st.group_id);
+    const current=db.prepare('SELECT status,payer_user_id,receiver_user_id FROM settlements WHERE id=? AND group_id=?').get(settlementId,st.group_id) as {status:string;payer_user_id:number;receiver_user_id:number}|undefined;
+    if(!current)return false;
+    const actorMembership=db.prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?').get(st.group_id,userId) as {role:string}|undefined;
+    if(!actorMembership||current.receiver_user_id!==userId)throw Object.assign(new Error('Only the payment recipient can confirm receipt of this settlement.'),{status:403,code:'SETTLEMENT_CONFIRM_FORBIDDEN'});
+    if(current.status==='confirmed')return false;
+    const changed=db.prepare("UPDATE settlements SET status = 'confirmed', confirmed_at = datetime('now') WHERE id = ? AND group_id=? AND status='recorded'").run(settlementId,st.group_id);
+    if(changed.changes!==1)return false;
     db.prepare(`
       INSERT INTO activity_logs (group_id, user_id, action, entity_type, entity_id, summary)
       VALUES (?, ?, 'settlement_confirmed', 'settlement', ?, ?)
@@ -356,7 +383,7 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
       st.group_id,
       userId,
       settlementId,
-      `${actorName} confirmed receipt of ${formatINR(st.amount_paise)} settlement from ${payer.full_name}`
+      `${receiver.full_name} confirmed ${formatINR(st.amount_paise)} settlement from ${payer.full_name}`
     );
     db.prepare(`
       INSERT INTO notifications (user_id, group_id, type, title, message, link_path)
@@ -364,9 +391,14 @@ balancesRouter.post('/settlements/:id/confirm', requireAuth, (req: AuthedRequest
     `).run(
       st.payer_user_id,
       st.group_id,
-      `${actorName} confirmed receipt of ${formatINR(st.amount_paise)}.`
+      `${receiver.full_name} confirmed receipt of ${formatINR(st.amount_paise)}.`
     );
-  })();
+    return true;
+  }).immediate();
 
-  res.json({ ok: true, status: 'confirmed' });
+  if(!confirmed){
+    const current=db.prepare('SELECT status FROM settlements WHERE id=? AND group_id=?').get(settlementId,st.group_id) as {status:string}|undefined;
+    if(current?.status!=='confirmed'){res.status(409).json({error:'The payer report is not ready for confirmation.'});return;}
+  }
+  res.json({ ok: true, status: 'confirmed', replayed: !confirmed });
 });

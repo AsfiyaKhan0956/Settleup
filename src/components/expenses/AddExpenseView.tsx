@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Loader2, Plus, Receipt, Sparkles, Trash2, Upload } from 'lucide-react';
-import { apiRequest } from '../../services/api.ts';
-import { formatINR, previewSplitCalculation, rupeesToPaise } from '../../utils/currency.ts';
+import { ArrowLeft, Check, Loader2, Plus, Receipt, Sparkles, Trash2, Upload } from 'lucide-react';
+import { apiRequest, ApiError } from '../../services/api.ts';
+import { formatINR, rupeesToPaise } from '../../utils/currency.ts';
 import { todayLocalYmd } from '../../utils/date.ts';
-import type { AuthUser, GroupSummary, MemberNetBalance, SplitMethod } from '../../types/index.ts';
+import type { AuthUser, GroupSummary, SplitMethod } from '../../types/index.ts';
+import { calculateGroupFinanceExpense } from '../../../shared/groupFinance.ts';
+import { participantKey, type FinanceParticipantRef } from '../../../shared/paise.ts';
 
 interface AddExpenseViewProps {
   currentUser: AuthUser;
@@ -19,7 +21,20 @@ interface ItemRow {
   name: string;
   unitPriceStr: string;
   quantity: number | '';
-  consumerUserIds: number[];
+  consumerKeys: string[];
+}
+
+interface ExpenseParticipant {
+  key: string;
+  ref: FinanceParticipantRef;
+  userId: number | null;
+  guestMemberId: number | null;
+  fullName: string;
+  email: string;
+  upiId: string | null;
+  avatarUrl: string | null;
+  role?: string;
+  isGuest: boolean;
 }
 
 const EXPENSE_CATEGORIES = [
@@ -44,27 +59,29 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
 }) => {
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<number | ''>(initialGroupId ?? '');
-  const [members, setMembers] = useState<MemberNetBalance[]>([]);
+  const [members, setMembers] = useState<ExpenseParticipant[]>([]);
+  const [canonicalGroup, setCanonicalGroup] = useState(false);
+  const [participantsLoaded, setParticipantsLoaded] = useState(false);
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
   const [category, setCategory] = useState('Food');
   const [expenseDate, setExpenseDate] = useState(todayLocalYmd());
-  const [paidByUserId, setPaidByUserId] = useState<number>(currentUser.id);
+  const [paidByKey, setPaidByKey] = useState<string>(`member:${currentUser.id}`);
   const [splitMethod, setSplitMethod] = useState<SplitMethod>('itemized');
   const [totalAmountStr, setTotalAmountStr] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState<string | null>(null);
 
   // Per-participant split inputs
-  const [selectedParticipants, setSelectedParticipants] = useState<number[]>([]);
-  const [exactMap, setExactMap] = useState<Record<number, string>>({});
-  const [pctMap, setPctMap] = useState<Record<number, string>>({});
-  const [sharesMap, setSharesMap] = useState<Record<number, string>>({});
+  const [selectedParticipants, setSelectedParticipants] = useState<string[]>([]);
+  const [exactMap, setExactMap] = useState<Record<string, string>>({});
+  const [pctMap, setPctMap] = useState<Record<string, string>>({});
+  const [sharesMap, setSharesMap] = useState<Record<string, string>>({});
 
   // Itemized split state
   const [items, setItems] = useState<ItemRow[]>([
-    { id: '1', name: '', unitPriceStr: '', quantity: 1, consumerUserIds: [] },
+    { id: '1', name: '', unitPriceStr: '', quantity: 1, consumerKeys: [] },
   ]);
   const [taxStr, setTaxStr] = useState('0');
   const [tipStr, setTipStr] = useState('0');
@@ -72,6 +89,17 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [expenseIdempotencyKey] = useState(() => crypto.randomUUID());
+  const [expectedUpdatedAt, setExpectedUpdatedAt] = useState('');
+  const [expectedVersion, setExpectedVersion] = useState<number | null>(null);
+  const [impactPreview, setImpactPreview] = useState<{ payloadHash: string; preview: any } | null>(null);
+
+  const refForKey = (key: string): FinanceParticipantRef => {
+    const member = members.find((candidate) => candidate.key === key);
+    if (!member) throw new Error('A selected participant is no longer available in this group.');
+    return member.ref;
+  };
+  const keyForRef = (ref: FinanceParticipantRef) => participantKey(ref);
 
   useEffect(() => {
     apiRequest<{ groups: GroupSummary[] }>('/api/groups').then((res) => {
@@ -82,98 +110,77 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
 
   useEffect(() => {
     if (!selectedGroupId) return;
-    apiRequest<{ members: MemberNetBalance[] }>(`/api/groups/${selectedGroupId}`).then((res) => {
-      setMembers(res.members);
-      const allIds = res.members.map((m) => m.userId);
-      setSelectedParticipants(allIds);
-      if (!allIds.includes(paidByUserId) && allIds.length > 0) {
-        setPaidByUserId(allIds[0]);
+    let active = true;
+    setParticipantsLoaded(false);
+    const load = async () => {
+      let nextMembers: ExpenseParticipant[] = [], isCanonical = false;
+      try {
+        const finance = await apiRequest<any>(`/api/group-finance/groups/${selectedGroupId}/summary`);
+        isCanonical = true;
+        nextMembers = finance.members.map((member: any) => {
+          const ref: FinanceParticipantRef = member.kind === 'guest' ? { kind: 'guest', guestMemberId: member.guestMemberId } : { kind: 'member', userId: member.userId };
+          return { key: participantKey(ref), ref, userId: member.userId, guestMemberId: member.guestMemberId, fullName: member.fullName,
+            email: member.email ?? '', upiId: member.upiId ?? null, avatarUrl: member.avatarUrl ?? null, role: member.role, isGuest: member.kind === 'guest' };
+        });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'CANONICAL_FINANCE_NOT_READY') throw error;
+        const legacy = await apiRequest<{ members: Array<any> }>(`/api/groups/${selectedGroupId}`);
+        nextMembers = legacy.members.filter((member) => member.userId != null).map((member) => {
+          const ref: FinanceParticipantRef = { kind: 'member', userId: member.userId };
+          return { key: participantKey(ref), ref, userId: member.userId, guestMemberId: null, fullName: member.fullName, email: member.email ?? '',
+            upiId: member.upiId ?? null, avatarUrl: member.avatarUrl ?? null, role: member.role, isGuest: false };
+        });
       }
-      const eqPct = allIds.length > 0 ? (100 / allIds.length).toFixed(2) : '0';
-      const nextPct: Record<number, string> = {};
-      const nextShares: Record<number, string> = {};
-      const nextExact: Record<number, string> = {};
-      allIds.forEach((id) => {
-        nextPct[id] = eqPct;
-        nextShares[id] = '1';
-        nextExact[id] = '0';
-      });
-      setPctMap(nextPct);
-      setSharesMap(nextShares);
-      setExactMap(nextExact);
-      setItems((prev) =>
-        prev.map((it) => ({
-          ...it,
-          consumerUserIds: it.consumerUserIds.length > 0 ? it.consumerUserIds : allIds,
-        }))
-      );
-    });
+      if (!active) return;
+      const allKeys = nextMembers.map((member) => member.key);
+      setCanonicalGroup(isCanonical);setMembers(nextMembers);setParticipantsLoaded(true);setSelectedParticipants(allKeys);
+      const initialPayer = allKeys.includes(paidByKey) ? paidByKey : allKeys[0] ?? '';
+      setPaidByKey(initialPayer);
+      const eqPct = allKeys.length ? (100 / allKeys.length).toFixed(2) : '0';
+      const nextPct: Record<string,string>={},nextShares:Record<string,string>={},nextExact:Record<string,string>={};
+      allKeys.forEach((key)=>{nextPct[key]=eqPct;nextShares[key]='1';nextExact[key]='0';});
+      setPctMap(nextPct);setSharesMap(nextShares);setExactMap(nextExact);
+      setItems((prev)=>prev.map((item)=>({ ...item, consumerKeys:item.consumerKeys.length?item.consumerKeys:allKeys })));
+    };
+    void load().catch((error)=>{if(active)setError(error instanceof Error?error.message:'Unable to load group participants.');}).finally(()=>{if(active)setParticipantsLoaded(true);});
+    return ()=>{active=false;};
   }, [selectedGroupId]);
 
   useEffect(() => {
-    if (!editExpenseId) return;
-    apiRequest<{
-      expense: {
-        group_id: number;
-        paid_by_user_id: number;
-        title: string;
-        description: string;
-        notes: string;
-        category: string;
-        split_method: SplitMethod;
-        tax_paise: number;
-        tip_paise: number;
-        discount_paise: number;
-        total_paise: number;
-        expense_date: string;
-        receipt_data_url: string | null;
-      };
-      splits: Array<{ user_id: number; owed_paise: number }>;
-      items: Array<{
-        name: string;
-        unit_price_paise: number;
-        quantity: number;
-        consumers: Array<{ user_id: number }>;
-      }>;
-    }>(`/api/expenses/${editExpenseId}`).then((res) => {
-      const e = res.expense;
-      setSelectedGroupId(e.group_id);
-      setPaidByUserId(e.paid_by_user_id);
-      setTitle(e.title);
-      setDescription(e.description || '');
-      setNotes(e.notes || '');
-      setCategory(e.category);
-      setSplitMethod(e.split_method);
-      setTotalAmountStr((e.total_paise / 100).toFixed(2));
-      setExpenseDate(e.expense_date);
-      setReceiptDataUrl(e.receipt_data_url);
-      setTaxStr((e.tax_paise / 100).toString());
-      setTipStr((e.tip_paise / 100).toString());
-      setDiscountStr((e.discount_paise / 100).toString());
-      setSelectedParticipants(res.splits.map((s) => s.user_id));
-
-      const nextExact: Record<number, string> = {};
-      res.splits.forEach((s) => {
-        nextExact[s.user_id] = (s.owed_paise / 100).toFixed(2);
-      });
-      setExactMap(nextExact);
-
-      if (res.items.length > 0) {
-        setItems(
-          res.items.map((it, idx) => ({
-            id: String(idx + 1),
-            name: it.name,
-            unitPriceStr: (it.unit_price_paise / 100).toString(),
-            quantity: it.quantity,
-            consumerUserIds: it.consumers.map((c) => c.user_id),
-          }))
-        );
+    if (!editExpenseId || !selectedGroupId || !participantsLoaded) return;
+    let active = true;
+    const load = async () => {
+      if (canonicalGroup) {
+        const { expense: e } = await apiRequest<{ expense: any }>(`/api/group-finance/expenses/${editExpenseId}`);
+        if (!active) return;
+        setExpectedVersion(Number(e.version));setExpectedUpdatedAt('');setTitle(e.title);setDescription(e.description??'');setNotes(e.notes??'');setCategory(e.category??'Other');
+        setSplitMethod(e.split_method);setTotalAmountStr((e.total_paise/100).toFixed(2));setExpenseDate(e.expense_date);setReceiptDataUrl(e.receipt_data_url??null);
+        setTaxStr((Number(e.tax_paise??0)/100).toString());setTipStr((Number(e.tip_paise??0)/100).toString());setDiscountStr((Number(e.discount_paise??0)/100).toString());
+        setPaidByKey(keyForRef(e.paidBy as FinanceParticipantRef));
+        const shares=e.shares??[];setSelectedParticipants(shares.map((share:any)=>keyForRef(share.user_id!=null?{kind:'member',userId:share.user_id}:{kind:'guest',guestMemberId:share.guest_member_id})));
+        const nextExact:Record<string,string>={},nextPct:Record<string,string>={},nextShares:Record<string,string>={};
+        shares.forEach((share:any)=>{const ref:FinanceParticipantRef=share.user_id!=null?{kind:'member',userId:share.user_id}:{kind:'guest',guestMemberId:share.guest_member_id};const key=keyForRef(ref);
+          nextExact[key]=(Number(share.owed_paise)/100).toFixed(2);const meta=String(share.share_meta??'');const bps=meta.match(/^bps:(\d+)$/)?.[1];if(bps)nextPct[key]=(Number(bps)/100).toString();const weight=meta.match(/^shares:(\d+)$/)?.[1];if(weight)nextShares[key]=weight;});
+        setExactMap(nextExact);setPctMap(nextPct);setSharesMap(nextShares);
+        setItems((e.items??[]).map((item:any,index:number)=>({id:item.client_key||String(index+1),name:item.name,unitPriceStr:(Number(item.unit_price_paise)/100).toFixed(2),quantity:Number(item.quantity),
+          consumerKeys:(item.consumers??[]).map((consumer:any)=>keyForRef(consumer.user_id!=null?{kind:'member',userId:consumer.user_id}:{kind:'guest',guestMemberId:consumer.guest_member_id}))})));
+        return;
       }
-    });
-  }, [editExpenseId]);
+      const res=await apiRequest<any>(`/api/expenses/${editExpenseId}`),e=res.expense;
+      if(!active)return;
+      setExpectedVersion(Number(e.version??1));setExpectedUpdatedAt(e.updated_at);setTitle(e.title);setDescription(e.description||'');setNotes(e.notes||'');setCategory(e.category);setSplitMethod(e.split_method);
+      setTotalAmountStr((e.total_paise/100).toFixed(2));setExpenseDate(e.expense_date);setReceiptDataUrl(e.receipt_data_url);setTaxStr((e.tax_paise/100).toString());setTipStr((e.tip_paise/100).toString());setDiscountStr((e.discount_paise/100).toString());
+      const payerKey=`member:${e.paid_by_user_id}`;setPaidByKey(payerKey);setSelectedParticipants(res.splits.map((share:any)=>`member:${share.user_id}`));
+      const nextExact:Record<string,string>={};res.splits.forEach((share:any)=>{nextExact[`member:${share.user_id}`]=(share.owed_paise/100).toFixed(2);});setExactMap(nextExact);
+      if(res.items.length)setItems(res.items.map((item:any,index:number)=>({id:String(index+1),name:item.name,unitPriceStr:(item.unit_price_paise/100).toString(),quantity:item.quantity,
+        consumerKeys:item.consumers.map((consumer:any)=>`member:${consumer.user_id}`)})));
+    };
+    void load().catch((error)=>{if(active)setError(error instanceof Error?error.message:'Unable to load expense.');});
+    return ()=>{active=false;};
+  }, [editExpenseId, selectedGroupId, participantsLoaded, canonicalGroup]);
 
   const loadTeaCoffeeSamosaExample = () => {
-    const ids = members.map((m) => m.userId);
+    const ids = members.map((m) => m.key);
     const firstFour = ids.slice(0, Math.max(1, ids.length - 1));
     const fifthOnly = ids.length > 1 ? [ids[ids.length - 1]] : ids;
 
@@ -190,51 +197,40 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
         name: 'Masala Chai',
         unitPriceStr: '25',
         quantity: 4,
-        consumerUserIds: firstFour,
+        consumerKeys: firstFour,
       },
       {
         id: 'coffee',
         name: 'Iced Espresso Coffee',
         unitPriceStr: '120',
         quantity: 1,
-        consumerUserIds: fifthOnly,
+        consumerKeys: fifthOnly,
       },
       {
         id: 'samosa',
         name: 'Crispy Samosas',
         unitPriceStr: '30',
         quantity: 5,
-        consumerUserIds: ids,
+        consumerKeys: ids,
       },
     ]);
   };
 
   const preview = useMemo(() => {
-    const activeIds =
-      splitMethod === 'itemized'
-        ? Array.from(new Set(items.flatMap((i) => i.consumerUserIds)))
-        : selectedParticipants;
-
-    return previewSplitCalculation({
-      splitMethod,
-      totalPaise: rupeesToPaise(totalAmountStr),
-      participants: activeIds.map((uid) => ({
-        userId: uid,
-        exactPaise: rupeesToPaise(exactMap[uid] || '0'),
-        percentage: Number(pctMap[uid] || '0') || 0,
-        shares: Number(sharesMap[uid] || '1') || 0,
-      })),
-      items: items.map((it) => ({
-        name: it.name,
-        unitPricePaise: rupeesToPaise(it.unitPriceStr || '0'),
-        quantity: Math.max(1, Math.round(it.quantity || 1)),
-        consumerUserIds: it.consumerUserIds,
-      })),
-      taxPaise: rupeesToPaise(taxStr || '0'),
-      tipPaise: rupeesToPaise(tipStr || '0'),
-      discountPaise: rupeesToPaise(discountStr || '0'),
-    });
-  }, [splitMethod, totalAmountStr, selectedParticipants, exactMap, pctMap, sharesMap, items, taxStr, tipStr, discountStr]);
+    try {
+      const activeKeys=splitMethod==='itemized'?Array.from(new Set(items.flatMap((item)=>item.consumerKeys))):selectedParticipants;
+      const calculation=calculateGroupFinanceExpense({splitMethod,totalPaise:rupeesToPaise(totalAmountStr),
+        taxPaise:rupeesToPaise(taxStr||'0'),tipPaise:rupeesToPaise(tipStr||'0'),discountPaise:rupeesToPaise(discountStr||'0'),
+        participants:activeKeys.map((key)=>({participant:refForKey(key),exactPaise:rupeesToPaise(exactMap[key]||'0'),basisPoints:Math.round((Number(pctMap[key]||'0')||0)*100),shares:Number(sharesMap[key]||'1')||0})),
+        items:splitMethod==='itemized'?items.map((item)=>({key:item.id,name:item.name,unitPricePaise:rupeesToPaise(item.unitPriceStr||'0'),quantity:Math.max(1,Math.round(Number(item.quantity||1)),),
+          payer:refForKey(paidByKey),consumers:item.consumerKeys.map(refForKey)})):[]});
+      return {valid:calculation.totalPaise>0,error:calculation.totalPaise>0?'':'Expense total must be greater than zero.',totalPaise:calculation.totalPaise,
+        perParticipantPaise:new Map(calculation.shares.map((share)=>[participantKey(share.participant),share.owedPaise]))};
+    }catch(error){return {valid:false,error:error instanceof Error?error.message:'Invalid expense split.',totalPaise:0,perParticipantPaise:new Map<string,number>()};}
+  }, [splitMethod,totalAmountStr,selectedParticipants,exactMap,pctMap,sharesMap,items,taxStr,tipStr,discountStr,members,paidByKey]);
+  const displayPayerKey=paidByKey;
+  const formPreviewKey=JSON.stringify({selectedGroupId,title,description,notes,category,expenseDate,paidByKey,splitMethod,totalAmountStr,receiptDataUrl,
+    selectedParticipants,exactMap,pctMap,sharesMap,items,taxStr,tipStr,discountStr});
 
   const handleReceiptUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -262,58 +258,45 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
       return;
     }
 
-    const activeIds =
-      splitMethod === 'itemized'
-        ? Array.from(new Set(items.flatMap((i) => i.consumerUserIds)))
-        : selectedParticipants;
-
-    const payload = {
-      groupId: Number(selectedGroupId),
-      paidByUserId,
-      title: title.trim(),
-      description: description.trim(),
-      notes: notes.trim(),
-      category,
-      splitMethod,
-      totalPaise: preview.totalPaise,
-      taxPaise: splitMethod === 'itemized' ? rupeesToPaise(taxStr || '0') : 0,
-      tipPaise: splitMethod === 'itemized' ? rupeesToPaise(tipStr || '0') : 0,
-      discountPaise: splitMethod === 'itemized' ? rupeesToPaise(discountStr || '0') : 0,
-      expenseDate,
-      receiptDataUrl,
-      clearReceipt: receiptDataUrl === null,
-      participants: activeIds.map((uid) => ({
-        userId: uid,
-        exactPaise: rupeesToPaise(exactMap[uid] || '0'),
-        percentage: Number(pctMap[uid] || '0') || 0,
-        shares: Number(sharesMap[uid] || '1') || 0,
-      })),
-      items:
-        splitMethod === 'itemized'
-          ? items.map((it) => ({
-              name: it.name.trim(),
-              unitPricePaise: rupeesToPaise(it.unitPriceStr || '0'),
-              quantity: Math.max(1, Math.round(it.quantity || 1)),
-              consumerUserIds: it.consumerUserIds,
-            }))
-          : undefined,
-    };
+    const activeKeys = splitMethod==='itemized'?Array.from(new Set(items.flatMap((item)=>item.consumerKeys))):selectedParticipants;
+    const expensePayerKey=paidByKey;
+    const expenseCategory=category;
+    const common={idempotencyKey:expenseIdempotencyKey,groupId:Number(selectedGroupId),title:title.trim(),description:description.trim(),notes:notes.trim(),category:expenseCategory,splitMethod,
+      totalPaise:preview.totalPaise,taxPaise:splitMethod==='itemized'?rupeesToPaise(taxStr||'0'):0,tipPaise:splitMethod==='itemized'?rupeesToPaise(tipStr||'0'):0,
+      discountPaise:splitMethod==='itemized'?rupeesToPaise(discountStr||'0'):0,expenseDate,receiptDataUrl};
+    const canonicalPayload={...common,payer:refForKey(expensePayerKey),participants:activeKeys.map((key)=>({participant:refForKey(key),exactPaise:rupeesToPaise(exactMap[key]||'0'),
+      basisPoints:Math.round((Number(pctMap[key]||'0')||0)*100),shares:Number(sharesMap[key]||'1')||0})),
+      items:splitMethod==='itemized'?items.map((item)=>({key:item.id,name:item.name.trim(),unitPricePaise:rupeesToPaise(item.unitPriceStr||'0'),quantity:Math.max(1,Math.round(Number(item.quantity||1))),
+        payer:refForKey(paidByKey),consumers:item.consumerKeys.map(refForKey),category})):[]};
+    const legacyPayload={...common,...(editExpenseId?{expectedUpdatedAt,expectedVersion:expectedVersion??1}:{}),paidByUserId:members.find((member)=>member.key===expensePayerKey)?.userId,
+      participants:activeKeys.map((key)=>({userId:members.find((member)=>member.key===key)?.userId,exactPaise:rupeesToPaise(exactMap[key]||'0'),
+        percentage:Number(pctMap[key]||'0')||0,shares:Number(sharesMap[key]||'1')||0})),
+      items:splitMethod==='itemized'?items.map((item)=>({key:item.id,name:item.name.trim(),unitPricePaise:rupeesToPaise(item.unitPriceStr||'0'),quantity:Math.max(1,Math.round(Number(item.quantity||1))),
+        consumerUserIds:item.consumerKeys.map((key)=>members.find((member)=>member.key===key)?.userId),paidByUserId:members.find((member)=>member.key===paidByKey)?.userId,category})):undefined};
 
     setLoading(true);
     try {
-      if (editExpenseId) {
-        await apiRequest(`/api/expenses/${editExpenseId}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
+      if (canonicalGroup) {
+        if (editExpenseId) {
+          if (expectedVersion == null) throw new Error('Refresh the expense before editing it.');
+          if(impactPreview?.payloadHash!==formPreviewKey){
+            const result=await apiRequest<any>(`/api/group-finance/expenses/${editExpenseId}/impact-preview`,{method:'POST',body:JSON.stringify({...canonicalPayload,mode:'replace',expectedVersion})});
+            setImpactPreview({payloadHash:formPreviewKey,preview:result.preview});return;
+          }
+          await apiRequest(`/api/group-finance/expenses/${editExpenseId}`,{method:'PUT',body:JSON.stringify({...canonicalPayload,expectedVersion})});
+          onToast('Expense revision saved. Previous expense history and settlements are preserved.','success');
+        } else {
+          await apiRequest('/api/group-finance/expenses',{method:'POST',body:JSON.stringify(canonicalPayload)});
+          onToast('Expense logged and participant shares saved atomically.','success');
+        }
+      } else if (editExpenseId) {
+        await apiRequest(`/api/expenses/${editExpenseId}`, { method: 'PUT', body: JSON.stringify(legacyPayload) });
         onToast('Expense updated and balances recalculated.', 'success');
       } else {
-        await apiRequest('/api/expenses', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        await apiRequest('/api/expenses', { method: 'POST', body: JSON.stringify(legacyPayload) });
         onToast('Expense logged and splits saved atomically.', 'success');
       }
+      setImpactPreview(null);
       onSaved(Number(selectedGroupId));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save expense.');
@@ -343,6 +326,9 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
+          <button type="button" onClick={onCancel} className="mb-2 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-100" aria-label="Back">
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
           <h1 className="font-display text-2xl font-bold text-slate-900">
             {editExpenseId ? 'Edit Expense' : 'Add Shared Expense'}
           </h1>
@@ -390,19 +376,10 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                   ))}
                 </select>
               </div>
-
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Paid By</label>
-                <select
-                  value={paidByUserId}
-                  onChange={(e) => setPaidByUserId(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {members.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.fullName} {m.userId === currentUser.id ? '(You)' : ''}
-                    </option>
-                  ))}
+                <label className="block text-xs font-medium text-slate-700 mb-1">Who paid this bill?</label>
+                <select value={paidByKey} onChange={(e) => setPaidByKey(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
+                  {members.map((member) => <option key={member.key} value={member.key}>{member.fullName}{member.userId === currentUser.id ? ' (You)' : ''}{member.isGuest ? ' (Guest)' : ''}</option>)}
                 </select>
               </div>
             </div>
@@ -435,19 +412,10 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {EXPENSE_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
+                <select value={category} onChange={(e) => setCategory(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
+                  {EXPENSE_CATEGORIES.map((option) => <option key={option} value={option}>{option}</option>)}
                 </select>
               </div>
-
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Description / Purpose</label>
                 <input
@@ -473,7 +441,6 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                     { id: 'equal', label: 'Equal' },
                     { id: 'exact', label: 'Exact ₹' },
                     { id: 'percentage', label: 'Percent %' },
-                    { id: 'shares', label: 'Shares' },
                   ] as Array<{ id: SplitMethod; label: string }>
                 ).map((mode) => (
                   <button
@@ -509,24 +476,24 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
 
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl">
                   {members.map((m) => {
-                    const checked = selectedParticipants.includes(m.userId);
+                    const checked = selectedParticipants.includes(m.key);
                     return (
-                      <div key={m.userId} className="px-4 py-3 flex items-center justify-between gap-3">
+                      <div key={m.key} className="px-4 py-3 flex items-center justify-between gap-3">
                         <label className="flex items-center gap-3 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() =>
                               setSelectedParticipants((prev) =>
-                                prev.includes(m.userId)
-                                  ? prev.filter((id) => id !== m.userId)
-                                  : [...prev, m.userId]
+                                prev.includes(m.key)
+                                  ? prev.filter((key) => key !== m.key)
+                                  : [...prev, m.key]
                               )
                             }
                             className="rounded border-slate-300 text-[#065F46]"
                           />
                           <span className="text-sm font-medium text-slate-900">
-                            {m.fullName} {m.userId === currentUser.id ? '(You)' : ''}
+                            {m.fullName} {m.userId === currentUser.id ? '(You)' : ''}{m.isGuest ? ' (Guest)' : ''}
                           </span>
                         </label>
 
@@ -535,8 +502,8 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                             type="number"
                             step="0.01"
                             min="0"
-                            value={exactMap[m.userId] ?? '0'}
-                            onChange={(e) => setExactMap({ ...exactMap, [m.userId]: e.target.value })}
+                            value={exactMap[m.key] ?? '0'}
+                            onChange={(e) => setExactMap({ ...exactMap, [m.key]: e.target.value })}
                             aria-label={`Exact amount for ${m.fullName}`}
                             className="w-28 px-2.5 py-1 text-sm font-mono-num text-right border border-slate-300 rounded"
                           />
@@ -548,8 +515,8 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                               step="0.1"
                               min="0"
                               max="100"
-                              value={pctMap[m.userId] ?? '0'}
-                              onChange={(e) => setPctMap({ ...pctMap, [m.userId]: e.target.value })}
+                              value={pctMap[m.key] ?? '0'}
+                              onChange={(e) => setPctMap({ ...pctMap, [m.key]: e.target.value })}
                               aria-label={`Percentage for ${m.fullName}`}
                               className="w-20 px-2.5 py-1 text-sm font-mono-num text-right border border-slate-300 rounded"
                             />
@@ -562,8 +529,8 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                               type="number"
                               step="1"
                               min="0"
-                              value={sharesMap[m.userId] ?? '1'}
-                              onChange={(e) => setSharesMap({ ...sharesMap, [m.userId]: e.target.value })}
+                              value={sharesMap[m.key] ?? '1'}
+                              onChange={(e) => setSharesMap({ ...sharesMap, [m.key]: e.target.value })}
                               aria-label={`Shares for ${m.fullName}`}
                               className="w-16 px-2.5 py-1 text-sm font-mono-num text-right border border-slate-300 rounded"
                             />
@@ -572,7 +539,7 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                         )}
                         {checked && splitMethod === 'equal' && (
                           <span className="font-mono-num text-sm text-slate-600">
-                            {formatINR(preview.perUserPaise.get(m.userId) ?? 0)}
+                            {formatINR(preview.perParticipantPaise.get(m.key) ?? 0)}
                           </span>
                         )}
                       </div>
@@ -668,7 +635,7 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                             setItems((prev) =>
                               prev.map((row) =>
                                 row.id === item.id
-                                  ? { ...row, consumerUserIds: members.map((m) => m.userId) }
+                                  ? { ...row, consumerKeys: members.map((m) => m.key) }
                                   : row
                               )
                             )
@@ -680,21 +647,21 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {members.map((m) => {
-                          const active = item.consumerUserIds.includes(m.userId);
+                          const active = item.consumerKeys.includes(m.key);
                           return (
                             <button
-                              key={m.userId}
+                              key={m.key}
                               type="button"
                               onClick={() =>
                                 setItems((prev) =>
                                   prev.map((row) => {
                                     if (row.id !== item.id) return row;
-                                    const exists = row.consumerUserIds.includes(m.userId);
+                                    const exists = row.consumerKeys.includes(m.key);
                                     return {
                                       ...row,
-                                      consumerUserIds: exists
-                                        ? row.consumerUserIds.filter((id) => id !== m.userId)
-                                        : [...row.consumerUserIds, m.userId],
+                                      consumerKeys: exists
+                                        ? row.consumerKeys.filter((key) => key !== m.key)
+                                        : [...row.consumerKeys, m.key],
                                     };
                                   })
                                 )
@@ -721,11 +688,11 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
                     setItems((prev) => [
                       ...prev,
                       {
-                        id: String(Date.now()),
+                        id: crypto.randomUUID(),
                         name: '',
                         unitPriceStr: '',
                         quantity: 1,
-                        consumerUserIds: members.map((m) => m.userId),
+                        consumerKeys: members.map((m) => m.key),
                       },
                     ])
                   }
@@ -794,23 +761,11 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Receipt Attachment</label>
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{receiptDataUrl ? 'Receipt attached (replace)' : 'Attach receipt photo'}</span>
-                    <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleReceiptUpload} className="sr-only" />
-                  </label>
-                  {receiptDataUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setReceiptDataUrl(null)}
-                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 border border-red-200 rounded-lg cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Remove receipt</span>
-                    </button>
-                  )}
-                </div>
+                <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{receiptDataUrl ? 'Receipt attached (click to replace)' : 'Attach receipt photo'}</span>
+                  <input type="file" accept="image/*" onChange={handleReceiptUpload} className="sr-only" />
+                </label>
               </div>
             </div>
           </div>
@@ -831,11 +786,11 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
           <div className="space-y-2.5">
             <p className="text-xs font-semibold text-slate-700">Individual Fair Shares</p>
             {members.map((m) => {
-              const owed = preview.perUserPaise.get(m.userId) ?? 0;
+              const owed = preview.perParticipantPaise.get(m.key) ?? 0;
               return (
-                <div key={m.userId} className="flex items-center justify-between text-sm py-1">
+                <div key={m.key} className="flex items-center justify-between text-sm py-1">
                   <span className="text-slate-700">
-                    {m.fullName} {m.userId === paidByUserId ? '(Payer)' : ''}
+                    {m.fullName} {m.key === displayPayerKey ? '(Payer)' : ''}
                   </span>
                   <span className="font-mono-num font-semibold text-slate-900">{formatINR(owed)}</span>
                 </div>
@@ -856,13 +811,21 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
           </div>
 
           <div className="flex flex-col gap-2.5 pt-2">
+            {editExpenseId && canonicalGroup && impactPreview?.payloadHash===formPreviewKey && <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <p className="font-semibold">Balance impact preview</p>
+              <p className="mt-1">Group expenditure: {formatINR(impactPreview.preview.totalExpenditureBeforePaise)} → {formatINR(impactPreview.preview.totalExpenditureAfterPaise)}.</p>
+              <div className="mt-2 space-y-1">{impactPreview.preview.participantImpacts.map((impact:any)=><p key={`${impact.participant.kind}-${impact.participant.userId??impact.participant.guestMemberId}`}>
+                {impact.name}: {formatINR(impact.netBeforePaise)} → {formatINR(impact.netAfterPaise)}
+              </p>)}</div>
+              <p className="mt-2">Existing settlements and confirmation records remain unchanged. If any expense or settlement changes, refresh and review again.</p>
+            </div>}
             <button
               type="submit"
-              disabled={loading || !preview.valid}
+              disabled={loading || !preview.valid || !participantsLoaded}
               className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{editExpenseId ? 'Save Changes' : 'Save Expense'}</span>
+              <span>{editExpenseId ? (canonicalGroup ? (impactPreview?.payloadHash===formPreviewKey ? 'Confirm Balance Impact & Save' : 'Preview Balance Impact') : 'Save Changes') : 'Save Expense'}</span>
             </button>
             <button
               type="button"

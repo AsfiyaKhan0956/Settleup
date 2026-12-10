@@ -10,6 +10,8 @@ import { handlePersonal } from "./cloudflare/personal.ts";
 import { handleAnalytics } from "./cloudflare/analytics.ts";
 import { handleAssistant } from "./cloudflare/assistant.ts";
 import { handleTripLedger } from "./cloudflare/tripLedger.ts";
+import { handleGroupFinance } from "./cloudflare/groupFinance.ts";
+import { handleGroupFinanceBackfill } from "./cloudflare/groupFinanceBackfill.ts";
 
 export interface WorkerEnv extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -32,7 +34,9 @@ const handlers: RouteHandler[] = [
   handlePersonal as RouteHandler,
   handleAnalytics as RouteHandler,
   handleAssistant as RouteHandler,
-  handleTripLedger as RouteHandler
+  handleTripLedger as RouteHandler,
+  handleGroupFinance as RouteHandler,
+  handleGroupFinanceBackfill as RouteHandler
 ];
 
 function resolveAllowedOrigins(request: Request, env: WorkerEnv): Set<string> {

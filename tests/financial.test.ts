@@ -2,12 +2,35 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateSplits,
+  allocateItemPayerCredits,
   rupeesToPaise,
   simplifyDebts,
   type MemberNetBalance,
 } from '../server/math.ts';
 import { hashPassword, isValidPhone, normalizePhone, verifyPassword } from '../server/security.ts';
 import { isSmsConfigured, isSmtpConfigured, sendGroupInvitationEmail, sendGroupInvitationSms } from '../server/mailer.ts';
+import { detectItemCategory } from '../shared/itemCategory.ts';
+
+test('item payer credits preserve total paise and retain the bill-payer fallback for shared charges', () => {
+  const credits = allocateItemPayerCredits(10_500, 1, [
+    { payerId: 2, totalPaise: 2_500 },
+    { payerId: 3, totalPaise: 7_000 },
+  ]);
+  assert.deepEqual([...credits], [[2, 2_500], [3, 7_000], [1, 1_000]]);
+  assert.equal([...credits.values()].reduce((sum, amount) => sum + amount, 0), 10_500);
+  assert.deepEqual([...allocateItemPayerCredits(500, 7, [])], [[7, 500]]);
+});
+
+test('item category detection uses known categories and falls back to Other', () => {
+  assert.equal(detectItemCategory('Fresh milk and bread'), 'Groceries');
+  assert.equal(detectItemCategory('Dinner at cafe'), 'Food');
+  assert.equal(detectItemCategory('Burger'), 'Food');
+  assert.equal(detectItemCategory('Chai'), 'Food');
+  assert.equal(detectItemCategory('Vegetables'), 'Groceries');
+  assert.equal(detectItemCategory('Washing powder'), 'Groceries');
+  assert.equal(detectItemCategory('Sauces'), 'Groceries');
+  assert.equal(detectItemCategory('Unclassified souvenir'), 'Other');
+});
 
 test('Five-person Tea, Coffee & Samosas item-wise split matches exact INR paise expectations', () => {
   // Tea: ₹100 / 4 consumers = ₹25 (2500 paise) each

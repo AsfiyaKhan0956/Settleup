@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, HelpCircle, Scale } from 'lucide-react';
 import { apiRequest } from '../../services/api.ts';
-import { formatBalanceDisplay, formatINR } from '../../utils/currency.ts';
+import { formatINR } from '../../utils/currency.ts';
 import type { AuthUser, MemberNetBalance, SimplifiedTransfer } from '../../types/index.ts';
 
 interface BalancesViewProps {
@@ -9,11 +9,14 @@ interface BalancesViewProps {
   onOpenPayQr: (transfer: {
     groupId: number;
     groupName: string;
-    payerUserId: number;
+    payerUserId: number | null;
     payerName: string;
-    receiverUserId: number;
+    receiverUserId: number | null;
     receiverName: string;
     amountPaise: number;
+    payer?: SimplifiedTransfer['payer'];
+    receiver?: SimplifiedTransfer['receiver'];
+    canonical?: boolean;
   }) => void;
 }
 
@@ -83,17 +86,18 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
             {formatINR(summary.totalOwedToMePaise)}
           </p>
         </div>
-        {(() => {
-          const overallDisplay = formatBalanceDisplay(summary.netBalancePaise);
-          return (
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">Overall Net Balance</p>
-              <p className={`font-mono-num text-2xl font-bold mt-1 ${overallDisplay.toneClass}`}>
-                {overallDisplay.text}
-              </p>
-            </div>
-          );
-        })()}
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs text-slate-500">Overall Net Balance</p>
+          <p
+            className={`font-mono-num text-2xl font-bold mt-1 ${
+              summary.netBalancePaise >= 0 ? 'text-[#065F46]' : 'text-[#B91C1C]'
+            }`}
+          >
+            {summary.netBalancePaise > 0
+              ? `+${formatINR(summary.netBalancePaise)}`
+              : formatINR(summary.netBalancePaise)}
+          </p>
+        </div>
       </div>
 
       {/* People I Owe vs People Who Owe Me */}
@@ -114,7 +118,7 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="font-mono-num text-base font-bold text-[#B91C1C]">
-                      {formatBalanceDisplay(-t.amountPaise).text}
+                      {formatINR(t.amountPaise)}
                     </span>
                     <button
                       type="button"
@@ -127,6 +131,9 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                           receiverUserId: t.toUserId,
                           receiverName: t.toName,
                           amountPaise: t.amountPaise,
+                          payer: t.payer,
+                          receiver: t.receiver,
+                          canonical: Boolean(t.payer && t.receiver),
                         })
                       }
                       className="px-3 py-1.5 text-xs font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-md cursor-pointer"
@@ -154,7 +161,7 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="font-mono-num text-base font-bold text-[#065F46]">
-                      {formatBalanceDisplay(t.amountPaise).text}
+                      +{formatINR(t.amountPaise)}
                     </span>
                     <button
                       type="button"
@@ -167,6 +174,9 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
                           receiverUserId: t.toUserId,
                           receiverName: t.toName,
                           amountPaise: t.amountPaise,
+                          payer: t.payer,
+                          receiver: t.receiver,
+                          canonical: Boolean(t.payer && t.receiver),
                         })
                       }
                       className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
@@ -196,22 +206,12 @@ export const BalancesView: React.FC<BalancesViewProps> = ({ currentUser, onOpenP
         <div className="space-y-4">
           {groups.map((g) => (
             <div key={g.groupId} className="border border-slate-200 rounded-xl p-4 space-y-3">
-              {(() => {
-                const groupNetDisplay = formatBalanceDisplay(g.myNetPaise);
-                return (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="font-display font-bold text-sm text-slate-900">{g.groupName}</h3>
-                    <div className="flex flex-wrap items-center gap-3 font-mono-num text-xs">
-                      <span className="text-slate-600">
-                        Paid {formatINR(g.myPaidPaise)} − Owed {formatINR(g.myOwedPaise)}
-                      </span>
-                      <span className={`font-semibold ${groupNetDisplay.toneClass}`}>
-                        {groupNetDisplay.text}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })()}
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-sm text-slate-900">{g.groupName}</h3>
+                <span className="font-mono-num text-xs text-slate-600">
+                  Paid {formatINR(g.myPaidPaise)} − Owed {formatINR(g.myOwedPaise)}
+                </span>
+              </div>
               {g.transfers.length > 0 ? (
                 <div className="flex flex-wrap gap-2">
                   {g.transfers.map((t, i) => (

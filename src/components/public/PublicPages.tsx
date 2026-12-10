@@ -45,7 +45,7 @@ const HELP_ARTICLES: HelpArticle[] = [
     id: 'guest-access',
     category: 'Groups & Invites',
     title: 'Read-Only Guest Access & Converting to a Full Account',
-    body: 'When someone opens a group invitation link without registering, they can enter a display name and view the group as a read-only guest — seeing expenses, balances, analytics, and settlement history. Guests cannot edit bills, invite members, or record settlements. If they later sign up or log in from the same session, SettleUp links their guest identity to their account automatically.',
+  body: 'When someone opens a group invitation link without registering, they can enter a display name and view the group as a read-only guest — seeing expenses, balances, analytics, and settlement history. Guests cannot create or edit expenses, invite members, or record settlements. If they later sign up or log in from the same session, SettleUp links their guest identity to their account without replacing their financial history.',
     keywords: ['guest', 'read only', 'no account', 'convert', 'preview'],
     route: '/groups',
     routeLabel: 'Open My Groups',
@@ -90,7 +90,7 @@ const HELP_ARTICLES: HelpArticle[] = [
     id: 'upi-qr-settlements',
     category: 'Balances & Settlements',
     title: 'Two-Step UPI QR Settlements & Why Scanning Does Not Auto-Settle',
-    body: 'SettleUp is an accounting ledger, not a banking payment processor. Open Settlements & QR, click "Pay via UPI QR", pay in Google Pay / PhonePe / Paytm, and enter your 12-digit UTR reference. The settlement starts as "recorded" (awaiting confirmation) and updates official group balances only after the recipient clicks "Confirm Receipt".',
+  body: 'SettleUp is an accounting ledger, not a banking payment processor. Direct recipient UPI Intent and QR payments go to the recipient; opening a UPI app or returning to SettleUp does not confirm payment. The payer reports payment and it remains pending until an authorized recipient confirms receipt. If a registered member pays an unregistered guest, that guest must register or sign in and personally confirm; an admin cannot bypass this. For payments between two unregistered guests, an authorized group admin may confirm only after reviewing supporting evidence.',
     keywords: ['upi', 'qr', 'utr', 'gpay', 'phonepe', 'paytm', 'confirm', 'two step', 'recorded'],
     route: '/settlements',
     routeLabel: 'Open Settlements & QR',
@@ -364,7 +364,7 @@ export const LegalPage: React.FC<{
             <strong>1. Nature of Service:</strong> SettleUp is an expense tracking and shared bill calculation tool. It is not a bank, wallet provider, or regulated payment aggregator.
           </p>
           <p>
-            <strong>2. Settlement Verification:</strong> UPI QR codes generated inside SettleUp facilitate external payments in user-installed UPI apps. A settlement becomes confirmed in the ledger only after manual confirmation by the recipient or group admin.
+          <strong>2. Settlement Verification:</strong> Direct recipient UPI Intent and QR codes facilitate external payments in user-installed UPI apps; opening the payment app is not confirmation. Payers report payment and authorized recipients confirm receipt. A registered member paying an unregistered guest remains pending until that guest registers or signs in and confirms. For two unregistered guests, an authorized admin may verify supporting evidence. Historical settlements with missing confirmation details remain marked as legacy/unknown.
           </p>
           <p>
             <strong>3. Audit Trail Integrity:</strong> Deleting an expense or removing a member is safeguarded when unsettled financial balances exist so group ledgers remain mathematically consistent.

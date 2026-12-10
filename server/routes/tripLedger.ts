@@ -3,7 +3,9 @@ import { db } from '../db.ts';
 import { requireAuth, type AuthedRequest } from '../middleware.ts';
 import { csvDocument, formatCsvDate } from '../csv.ts';
 import { todayYmd } from '../date.ts';
+import { allocateItemPayerCredits } from '../math.ts';
 import { allocateItemCost, calculateParticipantNetBalance, simplifyLedgerBalances } from '../tripLedgerMath.ts';
+import { detectItemCategory } from '../../shared/itemCategory.ts';
 
 export const tripLedgerRouter = Router();
 
@@ -12,6 +14,7 @@ interface ItemInput {
   unitPricePaise: number;
   quantity: number;
   participantIds: number[];
+  paidByParticipantId?: number;
 }
 
 interface ExpenseInput {
@@ -41,8 +44,17 @@ function calculateLedgerSummary(ledgerId: number) {
   let totalExpenditurePaise = 0;
   for (const expense of expenses) {
     totalExpenditurePaise += expense.total_paise;
-    const payer = map.get(expense.paid_by_participant_id);
-    if (payer) payer.paidPaise += expense.total_paise;
+    const itemPayments = db.prepare(`
+      SELECT paid_by_participant_id, SUM(total_paise) AS paid_paise
+      FROM trip_ledger_items WHERE expense_id = ? AND paid_by_participant_id IS NOT NULL
+      GROUP BY paid_by_participant_id
+    `).all(expense.id) as Array<{ paid_by_participant_id: number; paid_paise: number }>;
+    const credits = allocateItemPayerCredits(expense.total_paise, expense.paid_by_participant_id,
+      itemPayments.map((payment) => ({ payerId: payment.paid_by_participant_id, totalPaise: payment.paid_paise })));
+    for (const [payerId, amount] of credits) {
+      const payer = map.get(payerId);
+      if (payer) payer.paidPaise += amount;
+    }
   }
   const shares = db.prepare(`SELECT s.participant_id, s.owed_paise FROM trip_ledger_shares s JOIN trip_ledger_expenses e ON e.id = s.expense_id WHERE e.ledger_id = ?`).all(ledgerId) as Array<{ participant_id: number; owed_paise: number }>;
   for (const share of shares) {
@@ -80,13 +92,15 @@ function saveExpense(ledgerId: number, expenseId: number | null, body: ExpenseIn
     const unitPricePaise = Number(item.unitPricePaise);
     const quantity = Number(item.quantity);
     const participantIds = Array.isArray(item.participantIds) ? [...new Set(item.participantIds.map(Number))] : [];
+    const itemPayerId = Number(item.paidByParticipantId ?? payerId);
     if (!name || name.length > 100) throw new Error('Each item needs a name (maximum 100 characters).');
     if (!Number.isSafeInteger(unitPricePaise) || unitPricePaise <= 0) throw new Error(`Enter a valid price for ${name}.`);
     if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000) throw new Error(`Quantity for ${name} must be a whole number from 1 to 1,000.`);
     if (participantIds.length === 0 || participantIds.some((id) => !validParticipants.has(id))) throw new Error(`Choose at least one valid consumer for ${name}.`);
+    if (!validParticipants.has(itemPayerId)) throw new Error(`Choose a valid payer for ${name}.`);
     const totalPaise = unitPricePaise * quantity;
     if (!Number.isSafeInteger(totalPaise)) throw new Error(`The total for ${name} is too large.`);
-    return { name, unitPricePaise, quantity, totalPaise, participantIds };
+    return { name, unitPricePaise, quantity, totalPaise, participantIds, paidByParticipantId: itemPayerId, category: detectItemCategory(name) };
   });
   const totalPaise = normalized.reduce((sum, item) => sum + item.totalPaise, 0);
   if (!Number.isSafeInteger(totalPaise) || totalPaise <= 0) throw new Error('Bill total must be greater than zero.');
@@ -103,11 +117,11 @@ function saveExpense(ledgerId: number, expenseId: number | null, body: ExpenseIn
       db.prepare('DELETE FROM trip_ledger_items WHERE expense_id = ?').run(id);
       db.prepare('DELETE FROM trip_ledger_shares WHERE expense_id = ?').run(id);
     }
-    const insertItem = db.prepare('INSERT INTO trip_ledger_items (expense_id, name, unit_price_paise, quantity, total_paise) VALUES (?, ?, ?, ?, ?)');
+    const insertItem = db.prepare('INSERT INTO trip_ledger_items (expense_id, name, unit_price_paise, quantity, total_paise, category, paid_by_participant_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
     const insertConsumer = db.prepare('INSERT INTO trip_ledger_item_consumers (item_id, participant_id, share_paise) VALUES (?, ?, ?)');
     const shareTotals = new Map<number, number>();
     for (const item of normalized) {
-      const itemId = Number(insertItem.run(id, item.name, item.unitPricePaise, item.quantity, item.totalPaise).lastInsertRowid);
+      const itemId = Number(insertItem.run(id, item.name, item.unitPricePaise, item.quantity, item.totalPaise, item.category, item.paidByParticipantId).lastInsertRowid);
       for (const allocation of allocateItemCost(item.totalPaise, item.participantIds)) {
         insertConsumer.run(itemId, allocation.participantId, allocation.sharePaise);
         shareTotals.set(allocation.participantId, (shareTotals.get(allocation.participantId) ?? 0) + allocation.sharePaise);

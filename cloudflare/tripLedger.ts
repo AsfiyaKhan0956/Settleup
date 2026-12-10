@@ -2,6 +2,8 @@
 import type { CloudflareEnv } from "./db.ts";
 import { dbAll, dbFirst, dbRun } from "./db.ts";
 import { hashToken, readSessionToken } from "./security.ts";
+import { detectItemCategory } from "../shared/itemCategory.ts";
+import { allocateItemPayerCredits } from "../server/math.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -22,6 +24,7 @@ interface ItemInput {
   unitPricePaise: number;
   quantity: number;
   participantIds: number[];
+  paidByParticipantId?: number;
 }
 
 interface ExpenseInput {
@@ -152,18 +155,26 @@ async function calculateSummary(ledgerId: number, env: Env) {
   );
 
   const expenses = await dbAll<{
-    paid_by_participant_id: number; total_paise: number;
+    id: number; paid_by_participant_id: number; total_paise: number;
   }>(
     env.DB,
-    "SELECT paid_by_participant_id, total_paise FROM trip_ledger_expenses WHERE ledger_id = ?",
+    "SELECT id, paid_by_participant_id, total_paise FROM trip_ledger_expenses WHERE ledger_id = ?",
     [ledgerId]
   );
 
   let totalExpenditurePaise = 0;
   for (const e of expenses) {
     totalExpenditurePaise += e.total_paise;
-    const p = map.get(e.paid_by_participant_id);
-    if (p) p.paidPaise += e.total_paise;
+    const itemPayments = await dbAll<any>(env.DB,
+      `SELECT paid_by_participant_id, SUM(total_paise) AS paid_paise
+       FROM trip_ledger_items WHERE expense_id = ? AND paid_by_participant_id IS NOT NULL
+       GROUP BY paid_by_participant_id`, [e.id]);
+    const credits = allocateItemPayerCredits(e.total_paise, e.paid_by_participant_id,
+      itemPayments.map((payment: any) => ({ payerId: payment.paid_by_participant_id, totalPaise: Number(payment.paid_paise) })));
+    for (const [payerId, amount] of credits) {
+      const p = map.get(payerId);
+      if (p) p.paidPaise += amount;
+    }
   }
 
   const shares = await dbAll<{ participant_id: number; owed_paise: number }>(
@@ -248,6 +259,7 @@ async function saveExpense(
     const participantIds = Array.isArray(item.participantIds)
       ? [...new Set(item.participantIds.map(Number))]
       : [];
+    const itemPayerId = Number(item.paidByParticipantId ?? payerId);
 
     if (!name || name.length > 100)
       throw new Error("Each item needs a name (maximum 100 characters).");
@@ -257,12 +269,13 @@ async function saveExpense(
       throw new Error(`Quantity for ${name} must be from 1 to 1,000.`);
     if (!participantIds.length || participantIds.some(id => !validIds.has(id)))
       throw new Error(`Choose at least one valid consumer for ${name}.`);
+    if (!validIds.has(itemPayerId)) throw new Error(`Choose a valid payer for ${name}.`);
 
     const totalPaise = unitPricePaise * quantity;
     if (!Number.isSafeInteger(totalPaise))
       throw new Error(`The total for ${name} is too large.`);
 
-    return { name, unitPricePaise, quantity, totalPaise, participantIds };
+    return { name, unitPricePaise, quantity, totalPaise, participantIds, paidByParticipantId: itemPayerId, category: detectItemCategory(name) };
   });
 
   const totalPaise = normalized.reduce((sum, item) => sum + item.totalPaise, 0);
@@ -305,9 +318,9 @@ async function saveExpense(
   for (const item of normalized) {
     const itemResult = await env.DB.prepare(
       `INSERT INTO trip_ledger_items
-       (expense_id, name, unit_price_paise, quantity, total_paise)
-       VALUES (?, ?, ?, ?, ?)`
-    ).bind(id, item.name, item.unitPricePaise, item.quantity, item.totalPaise).run();
+       (expense_id, name, unit_price_paise, quantity, total_paise, category, paid_by_participant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).bind(id, item.name, item.unitPricePaise, item.quantity, item.totalPaise, item.category, item.paidByParticipantId).run();
 
     const itemId = Number(itemResult.meta.last_row_id);
 

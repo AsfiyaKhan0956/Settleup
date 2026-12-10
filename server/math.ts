@@ -19,6 +19,8 @@ export interface ExpenseItemInput {
   unitPricePaise: number;
   quantity: number;
   consumerUserIds: number[];
+  paidByUserId?: number;
+  category?: string;
 }
 
 export interface SplitCalculationInput {
@@ -37,6 +39,28 @@ export interface CalculatedUserSplit {
   itemSubtotalPaise: number;
   sharedChargesPaise: number;
   shareMeta: string;
+}
+
+/** Allocate the bill's recorded payment between item payers and the bill-level fallback payer. */
+export function allocateItemPayerCredits(
+  expenseTotalPaise: number,
+  fallbackPayerId: number,
+  itemPayments: Array<{ payerId: number; totalPaise: number }>,
+): Map<number, number> {
+  if (!Number.isSafeInteger(expenseTotalPaise) || !Number.isSafeInteger(fallbackPayerId)) {
+    throw new Error('Invalid expense payer allocation.');
+  }
+  const credits = new Map<number, number>();
+  let itemTotal = 0;
+  for (const payment of itemPayments) {
+    if (!Number.isSafeInteger(payment.payerId) || !Number.isSafeInteger(payment.totalPaise) || payment.totalPaise < 0) {
+      throw new Error('Invalid item payer allocation.');
+    }
+    credits.set(payment.payerId, (credits.get(payment.payerId) ?? 0) + payment.totalPaise);
+    itemTotal += payment.totalPaise;
+  }
+  credits.set(fallbackPayerId, (credits.get(fallbackPayerId) ?? 0) + expenseTotalPaise - itemTotal);
+  return credits;
 }
 
 export interface SplitCalculationResult {

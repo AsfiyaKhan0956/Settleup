@@ -1,15 +1,8 @@
 
 import type { CloudflareEnv } from "./db.ts";
-import { dbAll, dbFirst, dbRun } from "./db.ts";
+import { dbAll, dbFirst } from "./db.ts";
 import { hashToken, readSessionToken } from "./security.ts";
-import {
-  calculateSplits,
-  formatINR,
-  type ExpenseItemInput,
-  type SplitMethod,
-  type SplitParticipantInput,
-} from "../server/math.ts";
-import { validateSafeImageDataUrl } from "../server/imageValidation.ts";
+import { writeLegacyExpenseAtomically } from "./legacyExpenseOperations.ts";
 
 interface Env extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -20,26 +13,10 @@ interface AuthUser {
   fullName: string;
 }
 
-interface ExpensePayload {
-  groupId: number;
-  paidByUserId: number;
-  title: string;
-  description?: string;
-  notes?: string;
-  category: string;
-  splitMethod: SplitMethod;
-  totalPaise?: number;
-  taxPaise?: number;
-  tipPaise?: number;
-  discountPaise?: number;
-  expenseDate?: string;
-  receiptDataUrl?: string | null;
-  participants: SplitParticipantInput[];
-  items?: ExpenseItemInput[];
-}
-
 const json = (data: unknown, status = 200) =>
   Response.json(data, { status });
+
+async function sha256(value:string){const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,"0")).join("");}
 
 async function getUser(request: Request, env: Env): Promise<AuthUser | null> {
   const token = readSessionToken(request);
@@ -75,42 +52,6 @@ async function getMembership(
     "SELECT role FROM group_members WHERE group_id = ? AND user_id = ?",
     [groupId, userId]
   );
-}
-
-async function validateGroupUsers(
-  env: Env,
-  groupId: number,
-  userIds: number[]
-): Promise<boolean> {
-  if (!userIds.length || userIds.some(id => !Number.isInteger(id) || id <= 0)) {
-    return false;
-  }
-
-  const placeholders = userIds.map(() => "?").join(",");
-  const rows = await dbAll<{ user_id: number }>(
-    env.DB,
-    `SELECT user_id FROM group_members
-     WHERE group_id = ? AND user_id IN (${placeholders})`,
-    [groupId, ...userIds]
-  );
-
-  const valid = new Set(rows.map(row => row.user_id));
-  return userIds.every(id => valid.has(id));
-}
-
-function validDate(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(parsed.getTime()) &&
-    parsed.toISOString().slice(0, 10) === value;
-}
-
-async function readBody(request: Request): Promise<ExpensePayload | null> {
-  try {
-    return await request.json() as ExpensePayload;
-  } catch {
-    return null;
-  }
 }
 
 async function listExpenses(
@@ -217,7 +158,9 @@ async function getExpense(
 
   const itemsRaw = await dbAll<any>(
     env.DB,
-    "SELECT * FROM expense_items WHERE expense_id = ? ORDER BY id ASC",
+    `SELECT ei.*, ep.paid_by_user_id
+     FROM expense_items ei LEFT JOIN expense_item_payers ep ON ep.item_id = ei.id
+     WHERE ei.expense_id = ? ORDER BY ei.id ASC`,
     [expenseId]
   );
 
@@ -239,252 +182,20 @@ async function getExpense(
     expense,
     splits,
     items,
-    canEdit: membership.role === "admin" ||
-      expense.created_by_user_id === userId,
-    canDelete: membership.role === "admin" ||
-      expense.created_by_user_id === userId
+    canEdit: !expense.archived_at,
+    canDelete: !expense.archived_at
   });
 }
 
-async function writeExpense(
-  request: Request,
-  env: Env,
-  user: AuthUser,
-  expenseId?: number
-): Promise<Response> {
-  const body = await readBody(request);
-  if (!body) return json({ error: "Invalid request body." }, 400);
-
-  let existing: any = null;
-
-  if (expenseId) {
-    existing = await dbFirst<any>(
-      env.DB,
-      "SELECT * FROM expenses WHERE id = ?",
-      [expenseId]
-    );
-
-    if (!existing) return json({ error: "Expense not found." }, 404);
-
-    const membership = await getMembership(env, existing.group_id, user.id);
-    if (!membership || (membership.role !== "admin" && existing.created_by_user_id !== user.id)) {
-      return json({
-        error: "Only the expense creator or a group admin can edit this expense."
-      }, 403);
-    }
-  }
-
-  const groupId = expenseId ? existing.group_id : Number(body.groupId);
-  const membership = await getMembership(env, groupId, user.id);
-
-  if (!membership) {
-    return json({ error: "You are not a member of the selected group." }, 403);
-  }
-
-  const title = (body.title ?? "").trim();
-  const expenseDate = body.expenseDate ||
-    new Date().toISOString().slice(0, 10);
-
-  if (title.length < 2 || title.length > 120) {
-    return json({
-      error: "Expense title must be between 2 and 120 characters."
-    }, 400);
-  }
-
-  if (!validDate(expenseDate)) {
-    return json({ error: "Please enter a valid expense date." }, 400);
-  }
-
-  const paidByUserId = Number(body.paidByUserId);
-  const participantIds = Array.from(new Set([
-    paidByUserId,
-    ...(body.participants ?? []).map(p => Number(p.userId)),
-    ...(body.items ?? []).flatMap(item =>
-      (item.consumerUserIds ?? []).map(Number)
-    )
-  ]));
-
-  if (!await validateGroupUsers(env, groupId, participantIds)) {
-    return json({
-      error: "Payer and all split participants must belong to this group."
-    }, 400);
-  }
-
-  const wantsClearReceipt =
-    Boolean((body as { clearReceipt?: boolean }).clearReceipt) ||
-    body.receiptDataUrl === null ||
-    body.receiptDataUrl === "";
-  if (!wantsClearReceipt && body.receiptDataUrl !== undefined) {
-    const imgCheck = validateSafeImageDataUrl(body.receiptDataUrl, {
-      maxLength: 2_000_000,
-      label: "Receipt attachment"
-    });
-    if (!imgCheck.valid) {
-      return json({ error: imgCheck.error }, 400);
-    }
-  }
-
-  let computed: any;
-
-  try {
-    computed = calculateSplits({
-      splitMethod: body.splitMethod,
-      totalPaise: body.totalPaise,
-      participants: body.participants,
-      items: body.items,
-      taxPaise: body.taxPaise,
-      tipPaise: body.tipPaise,
-      discountPaise: body.discountPaise
-    });
-  } catch (error) {
-    return json({
-      error: error instanceof Error
-        ? error.message
-        : "Invalid split calculation."
-    }, 400);
-  }
-
-  let id = expenseId;
-
-  if (expenseId) {
-    await dbRun(
-      env.DB,
-      `UPDATE expenses
-       SET paid_by_user_id = ?, title = ?, description = ?, notes = ?,
-           category = ?, split_method = ?, subtotal_paise = ?,
-           tax_paise = ?, tip_paise = ?, discount_paise = ?,
-           total_paise = ?, expense_date = ?,
-           receipt_data_url = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, receipt_data_url) END,
-           updated_at = datetime('now')
-       WHERE id = ?`,
-      [
-        paidByUserId, title, (body.description ?? "").trim(),
-        (body.notes ?? "").trim(), body.category || "Food",
-        body.splitMethod, computed.subtotalPaise, computed.taxPaise,
-        computed.tipPaise, computed.discountPaise, computed.totalPaise,
-        expenseDate, wantsClearReceipt ? 1 : 0, wantsClearReceipt ? null : body.receiptDataUrl ?? null, expenseId
-      ]
-    );
-
-    await dbRun(
-      env.DB,
-      `DELETE FROM item_consumers
-       WHERE item_id IN (SELECT id FROM expense_items WHERE expense_id = ?)`,
-      [expenseId]
-    );
-    await dbRun(env.DB, "DELETE FROM expense_items WHERE expense_id = ?", [expenseId]);
-    await dbRun(env.DB, "DELETE FROM expense_splits WHERE expense_id = ?", [expenseId]);
-  } else {
-    const result = await env.DB.prepare(
-      `INSERT INTO expenses (
-        group_id, paid_by_user_id, created_by_user_id,
-        title, description, notes, category, split_method,
-        subtotal_paise, tax_paise, tip_paise, discount_paise,
-        total_paise, expense_date, receipt_data_url
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      groupId, paidByUserId, user.id, title,
-      (body.description ?? "").trim(), (body.notes ?? "").trim(),
-      body.category || "Food", body.splitMethod,
-      computed.subtotalPaise, computed.taxPaise, computed.tipPaise,
-      computed.discountPaise, computed.totalPaise, expenseDate,
-      body.receiptDataUrl ?? null
-    ).run();
-
-    id = Number(result.meta.last_row_id);
-  }
-
-  if (!id) return json({ error: "Could not save expense." }, 500);
-
-  if (body.splitMethod === "itemized" && body.items) {
-    for (const item of body.items) {
-      const unitPrice = Math.round(item.unitPricePaise);
-      const quantity = Math.round(item.quantity);
-      const itemResult = await env.DB.prepare(
-        `INSERT INTO expense_items
-         (expense_id, name, unit_price_paise, quantity, total_paise)
-         VALUES (?, ?, ?, ?, ?)`
-      ).bind(
-        id, item.name.trim(), unitPrice, quantity, unitPrice * quantity
-      ).run();
-
-      const itemId = Number(itemResult.meta.last_row_id);
-
-      for (const consumerId of Array.from(new Set(item.consumerUserIds))) {
-        await dbRun(
-          env.DB,
-          `INSERT INTO item_consumers (item_id, user_id, share_weight)
-           VALUES (?, ?, 1)`,
-          [itemId, consumerId]
-        );
-      }
-    }
-  }
-
-  const statements = computed.splits.map((split: any) =>
-    env.DB.prepare(
-      `INSERT INTO expense_splits
-       (expense_id, user_id, owed_paise, item_subtotal_paise,
-        shared_charges_paise, share_meta)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).bind(
-      id, split.userId, split.owedPaise,
-      split.itemSubtotalPaise, split.sharedChargesPaise,
-      split.shareMeta
-    )
-  );
-
-  statements.push(
-    env.DB.prepare(
-      "UPDATE groups SET updated_at = datetime('now') WHERE id = ?"
-    ).bind(groupId)
-  );
-
-  statements.push(
-    env.DB.prepare(
-      `INSERT INTO activity_logs
-       (group_id, user_id, action, entity_type, entity_id, summary)
-       VALUES (?, ?, ?, 'expense', ?, ?)`
-    ).bind(
-      groupId, user.id,
-      expenseId ? "expense_updated" : "expense_created",
-      id,
-      `${user.fullName} ${expenseId ? "updated" : "added"} "${title}" (${formatINR(computed.totalPaise)})`
-    )
-  );
-
-  for (const split of computed.splits) {
-    if (!expenseId && split.userId !== user.id && split.owedPaise > 0) {
-      statements.push(
-        env.DB.prepare(
-          `INSERT INTO notifications
-           (user_id, group_id, type, title, message, link_path)
-           VALUES (?, ?, 'expense_added', ?, ?, '/expenses')`
-        ).bind(
-          split.userId,
-          groupId,
-          `New expense: ${title}`,
-          `${user.fullName} logged "${title}". Your share is ${formatINR(split.owedPaise)}.`
-        )
-      );
-    }
-  }
-
-  if (statements.length) await env.DB.batch(statements);
-
-  return expenseId
-    ? json({ ok: true, computed })
-    : json({ expenseId: id, computed }, 201);
-}
-
 async function deleteExpense(
+  request: Request,
   env: Env,
   expenseId: number,
   user: AuthUser
 ): Promise<Response> {
   const existing = await dbFirst<any>(
     env.DB,
-    "SELECT group_id, created_by_user_id, title FROM expenses WHERE id = ?",
+    "SELECT group_id, created_by_user_id, title, updated_at, archived_at, version FROM expenses WHERE id = ?",
     [expenseId]
   );
 
@@ -492,37 +203,48 @@ async function deleteExpense(
 
   const membership = await getMembership(env, existing.group_id, user.id);
 
-  if (!membership ||
-      (membership.role !== "admin" && existing.created_by_user_id !== user.id)) {
+  if (!membership) {
     return json({
-      error: "Only the expense creator or a group admin can delete this expense."
+      error: "Only registered group members can archive or delete expenses."
     }, 403);
   }
 
-  await dbRun(
-    env.DB,
-    `DELETE FROM item_consumers
-     WHERE item_id IN (SELECT id FROM expense_items WHERE expense_id = ?)`,
-    [expenseId]
-  );
-  await dbRun(env.DB, "DELETE FROM expense_items WHERE expense_id = ?", [expenseId]);
-  await dbRun(env.DB, "DELETE FROM expense_splits WHERE expense_id = ?", [expenseId]);
-  await dbRun(env.DB, "DELETE FROM expenses WHERE id = ?", [expenseId]);
-
-  await dbRun(
-    env.DB,
-    `INSERT INTO activity_logs
-     (group_id, user_id, action, entity_type, entity_id, summary)
-     VALUES (?, ?, 'expense_deleted', 'expense', ?, ?)`,
-    [
-      existing.group_id,
-      user.id,
-      expenseId,
-      `${user.fullName} deleted expense "${existing.title}"`
-    ]
-  );
-
-  return json({ ok: true });
+  let body:any={};try{body=await request.json();}catch{}
+  const key=String(body.idempotencyKey??request.headers.get("Idempotency-Key")??"").trim();
+  const expected=String(body.expectedUpdatedAt??"");
+  const expectedVersion=Number(body.expectedVersion??existing.version??1);
+  if(key.length<8||key.length>128)return json({error:"An expense archive idempotency key is required."},400);
+  if(!expected||!Number.isSafeInteger(expectedVersion)||expectedVersion<1)return json({error:"Expense version is required. Refresh and try again.",code:"STALE_EXPENSE_VERSION"},409);
+  const hash=await sha256(JSON.stringify({operation:"expense_archive",groupId:existing.group_id,expenseId,expected,expectedVersion,reason:String(body.reason??"").trim()}));
+  const prior=await dbFirst<any>(env.DB,"SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?",[existing.group_id,user.id,key]);
+  if(prior)return prior.request_hash===hash&&prior.result_json?json({...JSON.parse(prior.result_json),replayed:true}):json({error:"This expense operation key conflicts with a prior request."},409);
+  if(expected!==existing.updated_at)return json({error:"Expense changed since it was loaded. Refresh and try again.",code:"STALE_EXPENSE_VERSION"},409);
+  const where="group_id=? AND actor_user_id=? AND idempotency_key=? AND request_hash=? AND operation_type='expense_archive' AND completed_at IS NULL";
+  try{
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO group_legacy_financial_operations(group_id,actor_user_id,idempotency_key,request_hash,operation_type)
+        SELECT ?,?,?,?,'expense_archive' WHERE EXISTS(SELECT 1 FROM group_finance_write_control WHERE group_id=? AND phase='legacy' AND settlement_mode='legacy')
+        AND NOT EXISTS(SELECT 1 FROM group_finance_writer_leases WHERE group_id=?)
+        AND EXISTS(SELECT 1 FROM group_members WHERE group_id=? AND user_id=?)
+        AND EXISTS(SELECT 1 FROM expenses WHERE id=? AND group_id=? AND updated_at=? AND version=? AND archived_at IS NULL)
+        ON CONFLICT(group_id,actor_user_id,idempotency_key) DO NOTHING`)
+        .bind(existing.group_id,user.id,key,hash,existing.group_id,existing.group_id,existing.group_id,user.id,expenseId,existing.group_id,expected,expectedVersion),
+      env.DB.prepare(`UPDATE expenses SET archived_at=datetime('now'),archived_by_user_id=?,archive_reason=?,updated_at=datetime('now'),version=version+1
+        WHERE id=? AND group_id=? AND updated_at=? AND version=? AND archived_at IS NULL AND EXISTS(SELECT 1 FROM group_legacy_financial_operations WHERE ${where})`)
+        .bind(user.id,String(body.reason??"").trim().slice(0,500),expenseId,existing.group_id,expected,expectedVersion,existing.group_id,user.id,key,hash),
+      env.DB.prepare(`INSERT INTO activity_logs(group_id,user_id,action,entity_type,entity_id,summary)
+        SELECT ?,?,'expense_archived','expense',?,? WHERE EXISTS(SELECT 1 FROM group_legacy_financial_operations WHERE ${where})`)
+        .bind(existing.group_id,user.id,expenseId,`${user.fullName} archived expense "${existing.title}"`,existing.group_id,user.id,key,hash),
+      env.DB.prepare(`UPDATE group_legacy_financial_operations SET result_json=?,completed_at=datetime('now') WHERE ${where}`)
+        .bind(JSON.stringify({ok:true,expenseId,archived:true}),existing.group_id,user.id,key,hash),
+    ]);
+  }catch{
+    const outcome=await dbFirst<any>(env.DB,"SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?",[existing.group_id,user.id,key]);
+    if(outcome?.request_hash===hash&&outcome.result_json)return json({...JSON.parse(outcome.result_json),replayed:true});
+    return json({error:"Expense was not archived. Retry with the same idempotency key.",code:"EXPENSE_WRITE_RETRY"},409);
+  }
+  const outcome=await dbFirst<any>(env.DB,"SELECT request_hash,result_json FROM group_legacy_financial_operations WHERE group_id=? AND actor_user_id=? AND idempotency_key=?",[existing.group_id,user.id,key]);
+  return outcome?.request_hash===hash&&outcome.result_json?json(JSON.parse(outcome.result_json)):json({error:"Expense changed or finance writes are paused.",code:"FINANCE_WRITE_RETRY"},409);
 }
 
 export async function handleExpenses(
@@ -550,7 +272,7 @@ export async function handleExpenses(
     }
 
     if (path === "/api/expenses" && request.method === "POST") {
-      return await writeExpense(request, env, user);
+      return await writeLegacyExpenseAtomically(request,env,user);
     }
 
     const match = path.match(/^\/api\/expenses\/(\d+)$/);
@@ -563,11 +285,11 @@ export async function handleExpenses(
     }
 
     if (request.method === "PUT") {
-      return await writeExpense(request, env, user, expenseId);
+      return await writeLegacyExpenseAtomically(request,env,user,expenseId);
     }
 
     if (request.method === "DELETE") {
-      return await deleteExpense(env, expenseId, user);
+      return await deleteExpense(request,env, expenseId, user);
     }
 
     return json({ error: "Method not allowed." }, 405);

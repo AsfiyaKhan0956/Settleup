@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { buildInvitationUrl, handleGroups, normalizeGuestName } from '../cloudflare/group.ts';
-import { emailInvitationLimits, escapeEmailHtml, sendInvitationEmails } from '../cloudflare/emailInvitations.ts';
 
 const token = 'a'.repeat(64);
 const validInvitation = {
@@ -30,7 +28,10 @@ class FakeD1 {
   joinedGuest: any = { id: 8, display_name: 'Alex Morgan', group_id: 27 };
   prepare(sql: string) { return new Statement(this, sql); }
   async first(sql: string, params: unknown[]) {
+    if (sql.includes('FROM sessions') && sql.includes('token_hash')) return { user_id: 3 };
+    if (sql.includes('SELECT id, full_name, email, phone FROM users WHERE id')) return { id: 3, full_name: 'Taylor', email: 'taylor@example.test', phone: null };
     if (sql.includes('FROM invitations i') && sql.includes('WHERE i.token = ?')) return this.invitation ?? null;
+    if (sql.includes('SELECT id FROM invitations WHERE id = ? AND group_id = ?')) return this.invitation ?? { id: 4 };
     if (sql.includes('FROM guest_sessions WHERE token_hash')) return null;
     if (sql.includes('FROM guest_sessions gs')) return this.session ?? null;
     if (sql.includes('FROM guest_members WHERE source_session_id')) return this.joinedGuest;
@@ -139,46 +140,38 @@ test('guest cookies cannot authorize registered group write routes', async () =>
   assert.equal(res?.status, 401);
 });
 
-test('email limits and HTML escaping are explicit', () => {
-  assert.equal(emailInvitationLimits.maxRecipientsPerRequest, 5);
-  assert.ok(emailInvitationLimits.dailyRecipientLimit > emailInvitationLimits.maxRecipientsPerRequest);
-  assert.equal(escapeEmailHtml(`<script a="&">'`), '&lt;script a=&quot;&amp;&quot;&gt;&#39;');
-});
-
-test('email endpoint enforces same-origin and does not report a failed send as success', async (t) => {
+test('Worker invitation routes allow only QR and WhatsApp, preserving invite-token sharing', async () => {
   const db = new FakeD1();
-  const user = { id: 3, fullName: 'Taylor', email: 'taylor@example.test' };
-  const env = {
-    DB: db, SESSION_SECRET: 'test-session-secret', CANONICAL_APP_URL: 'https://app.test',
-    APPS_SCRIPT_URL: 'https://script.google.com/macros/s/test-deployment/exec',
-    EMAIL_INTEGRATION_SECRET: 'x'.repeat(40)
-  } as any;
-  const denied = await sendInvitationEmails(request('https://app.test/api/groups/27/invitations/email', 'POST', { recipients: ['a@example.test'], requestId: '1234567890abcdef' }, { Origin: 'https://attacker.test' }), env, 27, user);
-  assert.equal(denied.status, 403);
+  const env = { DB: db, SESSION_SECRET: 'test-session-secret', CANONICAL_APP_URL: 'https://app.test' } as any;
+  const auth = { Authorization: 'Bearer member-session', Origin: 'https://app.test' };
+  const email = await handleGroups(request('https://app.test/api/groups/27/invitations/email', 'POST', { recipients: ['a@example.test'] }, auth), env);
+  assert.equal(email?.status, 410);
+  const addByEmail = await handleGroups(request('https://app.test/api/groups/27/members', 'POST', { email: 'a@example.test' }, auth), env);
+  assert.equal(addByEmail?.status, 410);
 
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, results: [{ index: 0, ok: false, error: 'gmail_daily_quota_exceeded' }] }), { status: 200 });
-  const failed = await sendInvitationEmails(request('https://app.test/api/groups/27/invitations/email', 'POST', { recipients: ['a@example.test'], requestId: '1234567890abcdef' }, { Origin: 'https://app.test' }), env, 27, user);
-  const result = await failed.json() as any;
-  assert.equal(failed.status, 200);
-  assert.equal(result.ok, false);
-  assert.equal(result.sentCount, 0);
-  assert.deepEqual(result.failedIndexes, [0]);
-  assert.ok(db.runs.some(row => row.sql.includes("delivery_status = ?")));
-});
+  for (const channel of ['email', 'phone', 'link']) {
+    const before = db.runs.length;
+    const rejected = await handleGroups(request('https://app.test/api/groups/27/invitations', 'POST', { channel, inviteePhone: '+15555550123' }, auth), env);
+    assert.equal(rejected?.status, 400, channel);
+    assert.equal(db.runs.length, before, channel);
+  }
 
-test('Apps Script source is send-only and declares only the mail-send scope', async () => {
-  const [script, manifest] = await Promise.all([
-    readFile(new URL('../apps-script/SettleUpMailer.gs', import.meta.url), 'utf8'),
-    readFile(new URL('../apps-script/appsscript.json', import.meta.url), 'utf8')
-  ]);
-  assert.match(script, /MailApp\.sendEmail/);
-  assert.doesNotMatch(script, /GmailApp|Gmail API|users\.messages/);
-  assert.match(script, /LockService\.getScriptLock/);
-  assert.match(script, /const\s+nonceKey\s*=\s*["']N_["']\s*\+\s*nonce\s*;/);
-  assert.match(script, /if\s*\(props\.getProperty\(nonceKey\)\)\s*return\s*\{\s*ok:\s*false,\s*error:\s*["']replayed_request["']\s*\}/);
-  assert.match(script, /props\.setProperty\(nonceKey,\s*String\(timestamp\)\)/);
-  const settings = JSON.parse(manifest);
-  assert.deepEqual(settings.oauthScopes, ['https://www.googleapis.com/auth/script.send_mail']);
+  for (const channel of ['qr', 'whatsapp']) {
+    const created = await handleGroups(request('https://app.test/api/groups/27/invitations', 'POST', { channel }, auth), env);
+    assert.equal(created?.status, 201, channel);
+    const result = await created!.json() as any;
+    assert.equal(result.channel, channel);
+    assert.match(result.inviteUrl, /guest-group\?invite=/);
+    assert.match(result.whatsappShareUrl, /^https:\/\/wa\.me\/\?text=/);
+    assert.doesNotMatch(result.whatsappShareUrl, /wa\.me\/\d/);
+  }
+  const eventUrl = 'https://app.test/api/groups/27/invitations/91/events';
+  const beforeHandoff = await handleGroups(request(eventUrl, 'POST', { eventType: 'whatsapp_share_initiated' }, auth), env);
+  assert.equal(beforeHandoff?.status, 400);
+  const afterHandoff = await handleGroups(request(eventUrl, 'POST', { eventType: 'whatsapp_share_initiated', handoffInitiated: true, eventKey: '12345678-1234-1234-1234-123456789012' }, auth), env);
+  assert.equal(afterHandoff?.status, 200);
+  assert.ok(db.runs.some(row => row.sql.includes('INSERT OR IGNORE INTO invitation_events')));
+  const inserts = db.runs.filter(row => row.sql.includes('INSERT INTO invitations'));
+  assert.equal(inserts.length, 2);
+  assert.ok(inserts.every(row => !row.sql.includes('invitee_email') && !row.sql.includes('invitee_phone')));
 });

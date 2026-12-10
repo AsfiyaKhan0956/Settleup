@@ -1,19 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { Edit3, Plus, Receipt, Search, Trash2, X } from 'lucide-react';
-import { apiRequest } from '../../services/api.ts';
+import { apiRequest, ApiError } from '../../services/api.ts';
 import { formatINR } from '../../utils/currency.ts';
 import type { AppRoute, ExpenseRecord, GroupSummary } from '../../types/index.ts';
 
 interface ExpensesHistoryViewProps {
   initialExpenseId?: number | null;
-  onNavigate: (route: AppRoute, params?: { editExpenseId?: number }) => void;
+  initialGroupId?: number | null;
+  onNavigate: (route: AppRoute, params?: { editExpenseId?: number; groupId?: number }) => void;
   onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
 
 interface ExpenseDetailPayload {
   expense: ExpenseRecord;
   splits: Array<{
-    user_id: number;
+    user_id: number | null;
+    guest_member_id?: number | null;
     full_name: string;
     owed_paise: number;
     item_subtotal_paise: number;
@@ -25,7 +27,7 @@ interface ExpenseDetailPayload {
     unit_price_paise: number;
     quantity: number;
     total_paise: number;
-    consumers: Array<{ user_id: number; full_name: string }>;
+    consumers: Array<{ user_id: number | null; guest_member_id?: number | null; full_name: string }>;
   }>;
   canEdit: boolean;
   canDelete: boolean;
@@ -33,6 +35,7 @@ interface ExpenseDetailPayload {
 
 export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
   initialExpenseId,
+  initialGroupId,
   onNavigate,
   onToast,
 }) => {
@@ -47,8 +50,11 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
 
   const [detail, setDetail] = useState<ExpenseDetailPayload | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [archiveIdempotency, setArchiveIdempotency] = useState<{ expenseId: number; key: string } | null>(null);
+  const [canonicalGroupIds, setCanonicalGroupIds] = useState<Set<number>>(new Set());
+  const [archivePreview, setArchivePreview] = useState<{ expenseId: number; result: any } | null>(null);
 
-  const fetchExpenses = () => {
+  const fetchExpenses = async () => {
     setLoading(true);
     const params = new URLSearchParams();
     if (groupId) params.set('groupId', groupId);
@@ -56,9 +62,29 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
     if (search.trim()) params.set('search', search.trim());
     params.set('sort', sort);
 
-    apiRequest<{ expenses: ExpenseRecord[] }>(`/api/expenses?${params.toString()}`)
-      .then((res) => setExpenses(res.expenses))
-      .finally(() => setLoading(false));
+    try {
+      const legacy = await apiRequest<{ expenses: ExpenseRecord[] }>(`/api/expenses?${params.toString()}`);
+      let canonicalIds = new Set<number>();
+      let canonicalRows: any[] = [];
+      try {
+        const overview = await apiRequest<{ groupSummaries: Array<{ groupId: number; groupName: string }> }>('/api/group-finance/overview');
+        canonicalIds = new Set(overview.groupSummaries.map((group) => group.groupId));
+        const canonical = await apiRequest<{ expenses: any[] }>('/api/group-finance/expenses');
+        const groupNames = new Map(overview.groupSummaries.map((group) => [group.groupId, group.groupName]));
+        canonicalRows = canonical.expenses.filter((expense) => canonicalIds.has(expense.group_id) && (!groupId || expense.group_id === Number(groupId)))
+          .map((expense) => ({ ...expense, id: expense.canonicalId, group_name: groupNames.get(expense.group_id) ?? '',
+            paid_by_user_id: expense.paidBy?.userId ?? null, paid_by_guest_member_id: expense.paidBy?.guestMemberId ?? null,
+            payer_name: expense.payerName, participantCount: expense.shares?.length ?? 0, canonicalId: expense.canonicalId })) as ExpenseRecord[];
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 404) throw error;
+      }
+      setCanonicalGroupIds(canonicalIds);
+      const rows = [...legacy.expenses.filter((expense) => !canonicalIds.has(expense.group_id)), ...canonicalRows]
+        .filter((expense) => category === 'All' || expense.category === category)
+        .filter((expense) => !search.trim() || `${expense.title} ${expense.payer_name}`.toLowerCase().includes(search.trim().toLowerCase()))
+        .sort((a, b) => sort === 'oldest' ? a.expense_date.localeCompare(b.expense_date) : sort === 'highest' ? b.total_paise - a.total_paise : sort === 'lowest' ? a.total_paise - b.total_paise : b.expense_date.localeCompare(a.expense_date));
+      setExpenses(rows);
+    } finally { setLoading(false); }
   };
 
   useEffect(() => {
@@ -70,14 +96,25 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
   }, [groupId, category, sort]);
 
   useEffect(() => {
-    if (initialExpenseId) {
-      openDetail(initialExpenseId);
-    }
-  }, [initialExpenseId]);
+    if (initialExpenseId && expenses.length) void openDetail(initialExpenseId, initialGroupId ?? undefined);
+  }, [initialExpenseId, initialGroupId, expenses.length, canonicalGroupIds]);
 
-  const openDetail = async (id: number) => {
+  const openDetail = async (id: number, requestedGroupId?: number) => {
     try {
-      const data = await apiRequest<ExpenseDetailPayload>(`/api/expenses/${id}`);
+      const row = expenses.find((expense) => expense.id === id && (requestedGroupId == null || expense.group_id === requestedGroupId));
+      const group = requestedGroupId ?? row?.group_id;
+      let data: ExpenseDetailPayload;
+      if (group != null && canonicalGroupIds.has(group)) {
+        const canonical = await apiRequest<{ expense: any }>(`/api/group-finance/expenses/${id}`);
+        const e = canonical.expense;
+        data = { expense: { ...e, id, group_id: group, group_name: groups.find((item) => item.id === group)?.name ?? '',
+          paid_by_user_id: e.paidBy?.userId ?? null, paid_by_guest_member_id: e.paidBy?.guestMemberId ?? null, payer_name: e.payerName,
+          creator_name: e.creator_name ?? '', participantCount: e.shares?.length ?? 0, version: e.version } as ExpenseRecord,
+          splits: (e.shares ?? []).map((share: any) => ({ user_id: share.user_id ?? null, guest_member_id: share.guest_member_id ?? null,
+            full_name: share.display_name_snapshot, owed_paise: share.owed_paise, item_subtotal_paise: share.item_subtotal_paise, shared_charges_paise: share.shared_charges_paise })),
+          items: (e.items ?? []).map((item: any) => ({ ...item, consumers: (item.consumers ?? []).map((consumer: any) => ({ user_id: consumer.user_id ?? null,
+            guest_member_id: consumer.guest_member_id ?? null, full_name: consumer.display_name_snapshot })) })), canEdit: !e.archived_at, canDelete: !e.archived_at };
+      } else data = await apiRequest<ExpenseDetailPayload>(`/api/expenses/${id}`);
       setDetail(data);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to load expense details', 'error');
@@ -85,11 +122,30 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
   };
 
   const handleDelete = async (id: number) => {
+    const canonical = detail ? canonicalGroupIds.has(detail.expense.group_id) : false;
+    const expectedUpdatedAt = detail?.expense.id === id ? detail.expense.updated_at : '';
+    const expectedVersion = detail?.expense.id === id ? detail.expense.version : undefined;
+    if ((!canonical && !expectedUpdatedAt) || (canonical && !expectedVersion)) {
+      onToast('Refresh the expense before archiving it.', 'error');
+      return;
+    }
+    const key = archiveIdempotency?.expenseId === id ? archiveIdempotency.key : crypto.randomUUID();
+    if (!archiveIdempotency || archiveIdempotency.expenseId !== id) setArchiveIdempotency({ expenseId: id, key });
     try {
-      await apiRequest(`/api/expenses/${id}`, { method: 'DELETE' });
+      if (canonical && archivePreview?.expenseId !== id) {
+        const preview = await apiRequest<any>(`/api/group-finance/expenses/${id}/impact-preview`, { method: 'POST', body: JSON.stringify({ mode: 'archive', expectedVersion }) });
+        setArchivePreview({ expenseId: id, result: preview.preview });
+        return;
+      }
+      await apiRequest(canonical ? `/api/group-finance/expenses/${id}` : `/api/expenses/${id}`, {
+        method: 'DELETE', body: JSON.stringify(canonical ? { idempotencyKey: key, expectedVersion, reason: 'Archived by group member' }
+          : { idempotencyKey: key, expectedUpdatedAt, expectedVersion: expectedVersion??1, reason: 'Archived by group member' }),
+      });
       setConfirmDeleteId(null);
       setDetail(null);
-      onToast('Expense deleted and group balances updated.', 'success');
+      setArchiveIdempotency(null);
+      setArchivePreview(null);
+      onToast('Expense archived. Its history and settlements are preserved.', 'success');
       fetchExpenses();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to delete expense', 'error');
@@ -200,15 +256,18 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
               <tbody className="divide-y divide-slate-100">
                 {expenses.map((exp) => (
                   <tr
-                    key={exp.id}
-                    onClick={() => openDetail(exp.id)}
+                    key={`${exp.group_id}:${exp.id}`}
+                    onClick={() => openDetail(exp.id,exp.group_id)}
                     className="h-12 hover:bg-slate-50 cursor-pointer transition-colors"
                   >
                     <td className="px-4 py-2.5 font-mono-num text-xs text-slate-500 whitespace-nowrap">
                       {exp.expense_date}
                     </td>
                     <td className="px-4 py-2.5">
-                      <p className="font-semibold text-slate-900">{exp.title}</p>
+                      <p className="font-semibold text-slate-900">
+                        {exp.title}
+                        {exp.archived_at && <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500">Archived</span>}
+                      </p>
                       <p className="text-xs text-slate-500">{exp.category}</p>
                     </td>
                     <td className="px-4 py-2.5 text-slate-700">{exp.group_name}</td>
@@ -310,7 +369,7 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
               <h3 className="font-display text-sm font-bold text-slate-900">Participant Shares</h3>
               <div className="border border-slate-200 rounded-xl divide-y divide-slate-100">
                 {detail.splits.map((s) => (
-                  <div key={s.user_id} className="px-4 py-2.5 flex items-center justify-between text-sm">
+                  <div key={s.user_id ?? `guest-${s.guest_member_id}`} className="px-4 py-2.5 flex items-center justify-between text-sm">
                     <span className="text-slate-800">{s.full_name}</span>
                     <span className="font-mono-num font-semibold text-slate-900">
                       {formatINR(s.owed_paise)}
@@ -335,17 +394,23 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
               <div className="pt-4 border-t border-slate-200 flex items-center justify-between">
                 {detail.canDelete && confirmDeleteId === detail.expense.id ? (
                   <div className="flex items-center gap-2">
-                    <span className="text-xs text-red-700 font-medium">Confirm delete this expense?</span>
+                    <span className="text-xs text-red-700 font-medium">Archive {formatINR(detail.expense.total_paise)}? It will stop affecting future balances. Existing settlements and payment evidence remain unchanged.</span>
+                    {archivePreview?.expenseId === detail.expense.id && <div className="text-xs text-slate-700">
+                      Proposed group expenditure: {formatINR(archivePreview.result.totalExpenditureBeforePaise)} → {formatINR(archivePreview.result.totalExpenditureAfterPaise)}.
+                      {archivePreview.result.participantImpacts.map((impact: any) => <span key={`${impact.participant.kind}-${impact.participant.userId ?? impact.participant.guestMemberId}`} className="ml-2">
+                        {impact.name}: {formatINR(impact.netBeforePaise)} → {formatINR(impact.netAfterPaise)}
+                      </span>)}
+                    </div>}
                     <button
                       type="button"
                       onClick={() => handleDelete(detail.expense.id)}
                       className="px-3 py-1.5 text-xs font-semibold bg-red-600 text-white rounded-md cursor-pointer"
                     >
-                      Yes, Delete
+                      {archivePreview?.expenseId === detail.expense.id ? 'Confirm Archive' : 'Preview Archive'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteId(null)}
+                      onClick={() => { setConfirmDeleteId(null); setArchivePreview(null); }}
                       className="px-3 py-1.5 text-xs text-slate-600 border border-slate-300 rounded-md cursor-pointer"
                     >
                       Cancel
@@ -357,16 +422,16 @@ export const ExpensesHistoryView: React.FC<ExpensesHistoryViewProps> = ({
                     onClick={() => setConfirmDeleteId(detail.expense.id)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" /> Delete Expense
+                    <Trash2 className="w-3.5 h-3.5" /> Archive Expense
                   </button>
-                ) : <span className="text-xs text-slate-500">Only the creator or a group admin can delete this expense.</span>}
+                ) : <span className="text-xs text-slate-500">Archived expenses are read only.</span>}
 
                 <button
                   type="button"
                   onClick={() => {
                     const id = detail.expense.id;
                     setDetail(null);
-                    onNavigate('/add-expense', { editExpenseId: id });
+                    onNavigate('/add-expense', { editExpenseId: id, groupId: detail.expense.group_id });
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#065F46] hover:bg-[#047857] rounded-lg cursor-pointer"
                 >
