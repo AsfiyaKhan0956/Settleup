@@ -127,14 +127,14 @@ async function canonicalSettlementConfirm(request: Request, env: FinanceEnv, set
         AND (?<>'' OR ?<>''))
         OR ((NOT EXISTS(SELECT 1 FROM group_financial_participants p JOIN guest_members g ON g.id=p.guest_member_id WHERE p.group_id=s.group_id AND p.id=s.payer_participant_id AND g.linked_user_id IS NULL)
           OR NOT EXISTS(SELECT 1 FROM group_financial_participants p JOIN guest_members g ON g.id=p.guest_member_id WHERE p.group_id=s.group_id AND p.id=s.receiver_participant_id AND g.linked_user_id IS NULL))
-        AND (s.status='recorded' OR (s.status='pending' AND EXISTS(
-          SELECT 1 FROM group_financial_participants p JOIN guest_members g ON g.id=p.guest_member_id
-          WHERE p.group_id=s.group_id AND p.id=s.payer_participant_id)))
+        AND s.status IN ('pending','recorded')
           AND EXISTS(SELECT 1 FROM roots rr JOIN group_financial_participants rp ON rp.id=rr.id
             WHERE rr.root_id=(SELECT root_id FROM roots WHERE id=s.receiver_participant_id) AND rp.user_id=?)))
     ON CONFLICT(event_key) DO NOTHING`;
   const confirmSql=`UPDATE group_financial_settlements SET status='confirmed',confirmed_by_user_id=?,confirmed_at=datetime('now'),
-      confirmation_method=CASE WHEN EXISTS(SELECT 1 FROM group_financial_settlement_events e WHERE e.event_key=? AND e.event_type='admin_evidence_verified') THEN 'admin_evidence' ELSE 'recipient' END,
+      confirmation_method=CASE WHEN EXISTS(SELECT 1 FROM group_financial_settlement_events e WHERE e.event_key=? AND e.event_type='admin_evidence_verified') THEN 'admin_evidence'
+        WHEN EXISTS(SELECT 1 FROM group_financial_settlement_events e WHERE e.settlement_id=? AND e.event_type='outside_payment_reported') THEN 'recipient'
+        ELSE 'recipient_direct' END,
       confirmation_evidence_reference=?,confirmation_evidence_data_url=?
     WHERE id=? AND group_id=? AND status IN ('pending','recorded')
       AND EXISTS(SELECT 1 FROM group_financial_settlement_events e WHERE e.event_key=? AND e.settlement_id=? AND e.actor_user_id=?
@@ -142,7 +142,7 @@ async function canonicalSettlementConfirm(request: Request, env: FinanceEnv, set
   try {
     await env.DB.batch([
       env.DB.prepare(eventSql).bind(settlement.group_id,settlement.payer_participant_id,settlement.receiver_participant_id,settlement.amount_paise,eventKey,user.id,evidenceReference,evidenceDataUrl,settlementId,settlement.group_id,user.id,user.id,evidenceReference,evidenceDataUrl,user.id),
-      env.DB.prepare(confirmSql).bind(user.id,eventKey,evidenceReference,evidenceDataUrl||null,settlementId,settlement.group_id,eventKey,settlementId,user.id,evidenceReference,evidenceDataUrl),
+      env.DB.prepare(confirmSql).bind(user.id,eventKey,settlementId,evidenceReference||null,evidenceDataUrl||null,settlementId,settlement.group_id,eventKey,settlementId,user.id,evidenceReference,evidenceDataUrl),
     ]);
   } catch { return await settlementEventReplay(env,settlementId,eventKey,user.id,"confirmation",evidenceReference,evidenceDataUrl,true); }
   return await settlementEventReplay(env,settlementId,eventKey,user.id,"confirmation",evidenceReference,evidenceDataUrl,false);

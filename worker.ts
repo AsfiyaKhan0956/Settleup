@@ -12,6 +12,7 @@ import { handleAssistant } from "./cloudflare/assistant.ts";
 import { handleTripLedger } from "./cloudflare/tripLedger.ts";
 import { handleGroupFinance } from "./cloudflare/groupFinance.ts";
 import { handleGroupFinanceBackfill } from "./cloudflare/groupFinanceBackfill.ts";
+import { hashToken, readSessionToken } from "./cloudflare/security.ts";
 
 export interface WorkerEnv extends CloudflareEnv {
   SESSION_SECRET: string;
@@ -122,12 +123,88 @@ export function applySecurityHeaders(response: Response, request: Request, allow
   });
 }
 
+async function resolveRequestEnv(request: Request, env: WorkerEnv): Promise<WorkerEnv> {
+  const path = new URL(request.url).pathname.replace(/\/+$/, "");
+  const method = request.method.toUpperCase();
+  const demoDb = env.DEMO_DB;
+
+  if (!demoDb || !path.startsWith("/api/")) return env;
+  if (path === "/api/health" || path === "/api/auth/register") return env;
+
+  // The explicit one-click demo endpoint always operates on the isolated demo database.
+  if (path === "/api/auth/demo") return { ...env, DB: demoDb };
+
+  // The visible demo credentials must authenticate against the demo database too.
+  if (path === "/api/auth/login" && method === "POST") {
+    try {
+      const body = await request.clone().json() as { email?: unknown };
+      if (String(body.email ?? "").trim().toLowerCase() === "aarav@settleup.app") {
+        return { ...env, DB: demoDb };
+      }
+    } catch {
+      // Let the auth handler return its normal invalid-body response.
+    }
+    return env;
+  }
+
+  // Public invitation-preview/guest-session routes have no normal account session.
+  // Route them to the demo database only when the invitation token or guest cookie
+  // is actually present there; otherwise leave them on the production database.
+  const inviteMatch = path.match(/^\/api\/groups\/invite\/([a-f0-9]{32,})/i);
+  if (inviteMatch) {
+    try {
+      const invite = await demoDb.prepare(
+        "SELECT 1 AS found FROM invitations WHERE token = ? LIMIT 1"
+      ).bind(inviteMatch[1]).first<{ found: number }>();
+      if (invite) return { ...env, DB: demoDb };
+    } catch {
+      // A missing demo schema must not affect production invitation traffic.
+    }
+  }
+
+  const guestCookie = (request.headers.get("Cookie") ?? "")
+    .split(";")
+    .map(part => part.trim())
+    .find(part => part.startsWith("settleup_guest="));
+  if (guestCookie) {
+    try {
+      const guestToken = decodeURIComponent(guestCookie.slice("settleup_guest=".length));
+      const guestHash = await hashToken(guestToken, env.SESSION_SECRET);
+      const guestSession = await demoDb.prepare(
+        "SELECT 1 AS found FROM guest_sessions WHERE token_hash = ? LIMIT 1"
+      ).bind(guestHash).first<{ found: number }>();
+      if (guestSession) return { ...env, DB: demoDb };
+    } catch {
+      // Invalid or absent demo guest session; continue with the regular session check.
+    }
+  }
+
+  // For every subsequent API request, select the database containing this session.
+  // Demo session tokens are only created in DEMO_DB; ordinary sessions stay in DB.
+  const token = readSessionToken(request);
+  if (token && env.SESSION_SECRET) {
+    try {
+      const tokenHash = await hashToken(token, env.SESSION_SECRET);
+      const demoSession = await demoDb.prepare(
+        `SELECT 1 AS found FROM sessions
+         WHERE token_hash = ? LIMIT 1`
+      ).bind(tokenHash).first<{ found: number }>();
+      if (demoSession) return { ...env, DB: demoDb };
+    } catch {
+      // A missing/uninitialized demo schema must never redirect ordinary traffic away from DB.
+    }
+  }
+
+  return env;
+}
+
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
 
     try {
+      let requestEnv = env;
       // Handle CORS preflight requests strictly for same-origin callers
       if (url.pathname.startsWith("/api/") && method === "OPTIONS") {
         const check = isAllowedSameOrigin(request, env);
@@ -163,6 +240,23 @@ export default {
         }
       }
 
+      const requestPath = url.pathname.replace(/\/+$/, "");
+      let demoCredentialLogin = false;
+      if (requestPath === "/api/auth/login" && method === "POST") {
+        try {
+          const body = await request.clone().json() as { email?: unknown };
+          demoCredentialLogin = String(body.email ?? "").trim().toLowerCase() === "aarav@settleup.app";
+        } catch {
+          // The auth handler returns the normal invalid-body response.
+        }
+      }
+      if ((requestPath === "/api/auth/demo" || demoCredentialLogin) && !env.DEMO_DB) {
+        return applySecurityHeaders(
+          Response.json({ error: "Live Demo database is not configured." }, { status: 503 }),
+          request
+        );
+      }
+      requestEnv = await resolveRequestEnv(request, env);
       if (url.pathname === "/" && method === "GET") {
         if (env.ASSETS) return applySecurityHeaders(await env.ASSETS.fetch(request), request);
         return applySecurityHeaders(
@@ -189,13 +283,13 @@ export default {
       }
 
       if (url.pathname.startsWith("/api/auth/")) {
-        const res = await handleAuth(request, env);
+        const res = await handleAuth(request, requestEnv);
         return applySecurityHeaders(res, request, validatedOrigin);
       }
 
       if (url.pathname.startsWith("/api/")) {
         for (const handler of handlers) {
-          const response = await handler(request, env);
+          const response = await handler(request, requestEnv);
           if (response) return applySecurityHeaders(response, request, validatedOrigin);
         }
         return applySecurityHeaders(

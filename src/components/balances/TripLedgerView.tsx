@@ -61,6 +61,18 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
     } finally { setLoading(false); }
   };
 
+  const deleteLedger = async (ledgerId: number, title: string) => {
+    if (!window.confirm(`Delete the entire Quick Split "${title}"? All its expenses, participants, items, shares, and settlements will be permanently deleted. Other splits will remain unchanged.`)) return;
+    try {
+      await apiRequest(`/api/trip-ledger/${ledgerId}`, { method: 'DELETE' });
+      const next = selectedId !== ledgerId ? selectedId : (ledgers.find((item) => item.id !== ledgerId)?.id ?? null);
+      onToast('Quick Split deleted.', 'success');
+      await loadLedgers(next);
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'Unable to delete Quick Split.', 'error');
+    }
+  };
+
   const loadDetail = async (id = selectedId) => {
     if (!id) return;
     const next = await apiRequest<LedgerDetail>(`/api/trip-ledger/${id}`);
@@ -224,7 +236,7 @@ export const TripLedgerView: React.FC<{ onToast: (message: string, tone?: 'succe
       {createOpen && <form onSubmit={createLedger} className="rounded-2xl border border-emerald-200 bg-white p-5 space-y-3"><h2 className="font-semibold text-slate-900">Create a Quick Split</h2><div className="grid gap-3 sm:grid-cols-2"><label className="text-xs font-semibold text-slate-600">Trip name<input required minLength={2} maxLength={100} value={tripName} onChange={(e) => setTripName(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm" placeholder="e.g. Goa Weekend"/></label><label className="text-xs font-semibold text-slate-600">Trip date<input type="date" required value={tripDate} onChange={(e) => setTripDate(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm"/></label></div><label className="block text-xs font-semibold text-slate-600">Description (optional)<textarea maxLength={500} value={tripDescription} onChange={(e) => setTripDescription(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 text-sm" rows={2}/></label><p className="text-xs text-slate-500">Two participants, Person A and Person B, will be added automatically. You can rename them or add more people later.</p><div className="flex justify-end gap-2"><button type="button" onClick={() => setCreateOpen(false)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">Cancel</button><button className="rounded-lg bg-[#065F46] px-4 py-2 text-sm font-semibold text-white">Create Quick Split</button></div></form>}
 
       <div className="grid gap-5 lg:grid-cols-[260px_minmax(0,1fr)]">
-        <aside className="rounded-2xl border border-slate-200 bg-white p-3"><h2 className="px-2 py-2 text-xs font-bold uppercase tracking-wider text-slate-500">Your trips</h2>{ledgers.length === 0 ? <p className="p-3 text-sm text-slate-500">No Quick Splits yet. Create one to begin.</p> : ledgers.map((ledger) => <button key={ledger.id} type="button" onClick={() => { setSelectedId(ledger.id); setPendingParticipantNames([]); setEditingTrip(false); void loadDetailFor(ledger.id); }} className={`mb-1 w-full rounded-xl p-3 text-left ${selectedId === ledger.id ? 'bg-emerald-50 ring-1 ring-emerald-200' : 'hover:bg-slate-50'}`}><span className="block text-sm font-semibold text-slate-900">{ledger.title}</span><span className="mt-1 block text-xs text-slate-500">{ledger.event_date} · {ledger.participants.length} people</span><span className="mt-1 block text-xs font-semibold text-slate-700">{formatINR(ledger.totalExpenditurePaise)}</span></button>)}</aside>
+        <aside className="rounded-2xl border border-slate-200 bg-white p-3"><h2 className="px-2 py-2 text-xs font-bold uppercase tracking-wider text-slate-500">Your splits</h2>{ledgers.length === 0 ? <p className="p-3 text-sm text-slate-500">No Quick Splits yet. Create one to begin.</p> : ledgers.map((ledger) => <div key={ledger.id} className={`mb-1 rounded-xl p-3 ${selectedId === ledger.id ? 'bg-emerald-50 ring-1 ring-emerald-200' : 'hover:bg-slate-50'}`}><div className="flex items-start gap-2"><button className="min-w-0 flex-1 text-left" type="button" onClick={() => { setSelectedId(ledger.id); setPendingParticipantNames([]); setEditingTrip(false); void loadDetailFor(ledger.id); }}><span className="block text-sm font-semibold text-slate-900">{ledger.title}</span><span className="mt-1 block text-xs text-slate-500">{ledger.event_date} · {ledger.participants.length} people</span><span className="mt-1 block text-xs font-semibold text-slate-700">{formatINR(ledger.totalExpenditurePaise)}</span></button><button type="button" title={`Delete ${ledger.title}`} aria-label={`Delete ${ledger.title}`} onClick={() => void deleteLedger(ledger.id, ledger.title)} className="rounded-lg p-2 text-slate-400 hover:bg-red-50 hover:text-red-600"><Trash2 className="h-4 w-4"/></button></div></div>)}</aside>
 
         <main className="min-w-0 space-y-5">
           {!detail ? <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center"><Users className="mx-auto h-8 w-8 text-slate-400"/><p className="mt-3 text-sm font-semibold text-slate-800">Choose a trip or create a new one</p></div> : <>

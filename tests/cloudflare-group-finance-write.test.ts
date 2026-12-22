@@ -497,6 +497,26 @@ test("canonical Worker settlement batch failure rolls back claim, settlement and
   }finally{await closeFixture(f);}
 });
 
+test("canonical receiver can directly confirm a pending cash settlement without payer report or UTR",async()=>{
+  const f=await fixture();
+  try{
+    await seedCanonicalDebt(f.database);
+    const createdResponse=await postCanonicalSettlement(f.database,1,{payer:{kind:"member",userId:2},receiver:{kind:"member",userId:1},amountPaise:100,paymentMethod:"cash",idempotencyKey:"canonical-cash-direct-001"});
+    assert.equal(createdResponse?.status,201,await createdResponse?.clone().text());
+    const created=await createdResponse!.json() as any;
+    assert.equal(created.status,"pending");
+    const confirmed=await handleGroupFinance(new Request(`https://settleup.test/api/group-finance/settlements/${created.settlementId}/confirm`,{
+      method:"POST",headers:{Authorization:`Bearer ${adminSessionToken}`,"Content-Type":"application/json"},body:JSON.stringify({idempotencyKey:"canonical-cash-recipient-confirm-001"}),
+    }),{DB:f.database,SESSION_SECRET:secret});
+    assert.equal(confirmed?.status,200,await confirmed?.clone().text());
+    assert.equal((await confirmed!.json() as any).status,"confirmed");
+    const stored=await f.database.prepare("SELECT status,confirmation_method,confirmation_evidence_reference FROM group_financial_settlements WHERE id=?").bind(created.settlementId).first<any>();
+    assert.deepEqual(stored,{status:"confirmed",confirmation_method:"recipient_direct",confirmation_evidence_reference:null});
+    assert.equal(await f.database.prepare("SELECT COUNT(*) n FROM group_financial_settlement_events WHERE settlement_id=? AND event_type='recipient_confirmed'").bind(created.settlementId).first<number>("n"),1);
+    assert.equal(await f.database.prepare("SELECT COUNT(*) n FROM group_financial_settlement_events WHERE settlement_id=? AND event_type='outside_payment_reported'").bind(created.settlementId).first<number>("n"),0);
+  }finally{await closeFixture(f);}
+});
+
 test("canonical Worker settlement enforces guest and admin confirmation policy and readiness",async()=>{
   const f=await fixture();
   try{

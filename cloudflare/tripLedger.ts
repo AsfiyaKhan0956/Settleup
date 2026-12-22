@@ -594,6 +594,25 @@ export async function handleTripLedger(
       return json({ ok: true, ledgerId: settlement.ledger_id });
     }
 
+    // DELETE AN ENTIRE QUICK SPLIT LEDGER (only the authenticated owner's ledger)
+    const deleteLedgerMatch = path.match(/^\/api\/trip-ledger\/(\d+)$/);
+    if (deleteLedgerMatch && request.method === "DELETE") {
+      const ledgerId = Number(deleteLedgerMatch[1]);
+      const ledger = await ownedLedger(ledgerId, userId, env);
+      if (!ledger) return json({ error: "Quick Split not found." }, 404);
+      await env.DB.batch([
+        // Preserve legacy manual-balance records; they are a separate feature.
+        env.DB.prepare("UPDATE manual_balances SET trip_ledger_id = NULL WHERE trip_ledger_id = ? AND user_id = ?").bind(ledgerId, userId),
+        env.DB.prepare("UPDATE manual_balance_events SET trip_ledger_id = NULL WHERE trip_ledger_id = ? AND user_id = ?").bind(ledgerId, userId),
+        env.DB.prepare("UPDATE external_participants SET trip_ledger_id = NULL WHERE trip_ledger_id = ? AND user_id = ?").bind(ledgerId, userId),
+        env.DB.prepare("DELETE FROM trip_ledger_settlements WHERE ledger_id = ?").bind(ledgerId),
+        env.DB.prepare("DELETE FROM trip_ledger_expenses WHERE ledger_id = ?").bind(ledgerId),
+        env.DB.prepare("DELETE FROM trip_ledger_participants WHERE ledger_id = ?").bind(ledgerId),
+        env.DB.prepare("DELETE FROM trip_ledgers WHERE id = ? AND user_id = ?").bind(ledgerId, userId)
+      ]);
+      return json({ ok: true });
+    }
+
     // LEDGER-SCOPED ROUTES
     const ledgerMatch = path.match(/^\/api\/trip-ledger\/(\d+)(?:\/(.*))?$/);
     if (ledgerMatch) {

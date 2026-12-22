@@ -1,6 +1,6 @@
 
 import type { CloudflareEnv } from "./db.ts";
-import { dbAll, dbFirst, dbRun } from "./db.ts";
+import { dbAll, dbFirst, dbRun, dbBatch } from "./db.ts";
 import { hashToken, readSessionToken, generateOpaqueToken } from "./security.ts";
 import { allocateItemPayerCredits } from "../server/math.ts";
 import { readCanonicalGroupFinance } from "./groupFinanceRead.ts";
@@ -211,7 +211,13 @@ async function getGroupBalances(env: Env, groupId: number) {
   return {
     members: membersWithBalances,
     transfers,
-    totalExpenditurePaise: expenses?.total ?? 0,
+    totalExpenditurePaise: Number(expenses?.total ?? 0) + Number((await dbFirst<{ total: number }>(
+      env.DB,
+      `SELECT COALESCE(SUM(total_paise), 0) AS total
+       FROM group_financial_expenses
+       WHERE group_id = ? AND archived_at IS NULL AND source_legacy_expense_id IS NULL`,
+      [groupId]
+    ))?.total ?? 0),
     confirmedSettledPaise: settled?.total ?? 0
   };
 }
@@ -521,23 +527,50 @@ async function updateGroup(
 
 async function deleteGroup(env: Env, groupId: number, user: User) {
   const member = await membership(env, groupId, user.id);
-
   if (!member || member.role !== "admin") {
-    return json({
-      error: "Only group admins can delete this group."
-    }, 403);
+    return json({ error: "Only group admins can delete this group." }, 403);
   }
 
-  const balances = await getGroupBalances(env, groupId);
+  const group = await dbFirst<{ id: number }>(env.DB, "SELECT id FROM groups WHERE id = ?", [groupId]);
+  if (!group) return json({ error: "Group not found." }, 404);
 
-  if (balances.members.some(m => m.netPaise !== 0)) {
-    return json({
-      error: "Cannot delete a group with unsettled member balances. Settle balances or archive the group instead."
-    }, 400);
-  }
-
-  await dbRun(env.DB, "DELETE FROM groups WHERE id = ?", [groupId]);
-
+  // Delete only rows owned by this group. Clear the intentional cross-references
+  // first, then remove canonical and legacy finance records in FK-safe order.
+  const statements = [
+    env.DB.prepare("INSERT INTO group_deletion_authorizations (group_id, actor_user_id) VALUES (?, ?)").bind(groupId, user.id),
+    env.DB.prepare("DELETE FROM group_financial_settlement_events WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_settlement_legacy_details WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_expense_revisions WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM legacy_expense_revision_snapshots WHERE group_id = ?").bind(groupId),
+    env.DB.prepare(`UPDATE group_finance_write_operations SET target_expense_id = NULL, resulting_expense_id = NULL WHERE group_id = ?`).bind(groupId),
+    env.DB.prepare(`DELETE FROM group_finance_write_operations WHERE group_id = ?`).bind(groupId),
+    env.DB.prepare(`UPDATE expenses SET financial_operation_id = NULL WHERE group_id = ?`).bind(groupId),
+    env.DB.prepare(`UPDATE group_legacy_financial_operations SET target_expense_id = NULL, planned_expense_id = NULL, planned_settlement_id = NULL, result_expense_id = NULL, result_settlement_id = NULL WHERE group_id = ?`).bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_item_consumers WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_item_payers WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_expense_shares WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_expense_items WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_settlements WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_expenses WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("UPDATE group_financial_participants SET canonical_participant_id = NULL WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_financial_participants WHERE group_id = ?").bind(groupId),
+    env.DB.prepare(`DELETE FROM guest_finance_claims WHERE guest_member_id IN (SELECT id FROM guest_members WHERE group_id = ?)
+      OR reserved_user_id IN (SELECT user_id FROM group_members WHERE group_id = ?) AND guest_member_id IN (SELECT id FROM guest_members WHERE group_id = ?)
+      OR converted_user_id IN (SELECT user_id FROM group_members WHERE group_id = ?) AND guest_member_id IN (SELECT id FROM guest_members WHERE group_id = ?)`)
+      .bind(groupId, groupId, groupId, groupId, groupId),
+    env.DB.prepare("DELETE FROM group_finance_recovery_events WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_finance_writer_leases WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_finance_backfill_runs WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_finance_backfill_state WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_finance_write_control WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM expenses WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM settlements WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_legacy_financial_operations WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM guest_members WHERE group_id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM groups WHERE id = ?").bind(groupId),
+    env.DB.prepare("DELETE FROM group_deletion_authorizations WHERE group_id = ?").bind(groupId)
+  ];
+  await dbBatch(env.DB, statements);
   return json({ ok: true });
 }
 

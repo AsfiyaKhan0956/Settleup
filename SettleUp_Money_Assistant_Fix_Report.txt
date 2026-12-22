@@ -1,0 +1,19 @@
+SettleUp — Money Assistant targeted fix
+
+Source: Settleup-com.zip
+Modified file: cloudflare/assistant.ts
+
+Changes (only this file):
+1. expenses.paid_by -> expenses.paid_by_user_id
+2. expenses.is_deleted = 0 -> expenses.archived_at IS NULL (both paid and owed subqueries)
+
+Preserved: settlement calculations, SQL parameter order, all other assistant code, and all other project files.
+
+Validation:
+- Confirmed the original SQL fragments existed exactly once each.
+- Confirmed no old e.paid_by / e.is_deleted references remain in this query.
+- Executed the corrected group-balance SQL against an in-memory SQLite schema matching the production columns supplied in this conversation; query executed and returned expected test totals.
+- This is a local SQL compatibility check, not a live production request test.
+- No database, migration, deployment, or Live Demo changes were made.
+
+SHA-256 of modified file: 8aee0f65be6c02f17a51eaf4e70ae3e2cbbe3aea40799dbe80f746bb03edfdb8

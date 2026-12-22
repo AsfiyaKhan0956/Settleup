@@ -329,6 +329,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
   };
 
   const handleDeleteGroup = async () => {
+    if (!window.confirm(`Permanently delete "${group?.name ?? 'this group'}" and all of its expenses, splits, settlements (including pending or unpaid ones), invitations, and group activity? Other groups and your personal records will remain unchanged.`)) return;
     try {
       await apiRequest(`/api/groups/${groupId}`, { method: 'DELETE' });
       onToast('Group deleted.', 'success');
@@ -968,7 +969,7 @@ export const GroupWorkspaceView: React.FC<GroupWorkspaceViewProps> = ({
               onClick={handleDeleteGroup}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg cursor-pointer"
             >
-              <Trash2 className="w-4 h-4" /> Delete Group (Only if settled)
+              <Trash2 className="w-4 h-4" /> Delete Group
             </button>
           </div>
         </div>

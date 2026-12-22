@@ -670,11 +670,11 @@ async function confirmSettlement(
         SELECT ?,?,?,?,'settlement_confirm',? WHERE EXISTS(SELECT 1 FROM group_finance_write_control c WHERE c.group_id=? AND c.phase='legacy' AND c.settlement_mode='legacy')
         AND NOT EXISTS(SELECT 1 FROM group_finance_writer_leases WHERE group_id=?)
         AND EXISTS(SELECT 1 FROM group_members WHERE group_id=? AND user_id=?)
-        AND EXISTS(SELECT 1 FROM settlements s WHERE s.id=? AND s.group_id=? AND s.status='recorded'
+        AND EXISTS(SELECT 1 FROM settlements s WHERE s.id=? AND s.group_id=? AND s.status IN ('pending','recorded')
           AND (s.receiver_user_id=? OR EXISTS(SELECT 1 FROM group_members gm WHERE gm.group_id=s.group_id AND gm.user_id=? AND gm.role='admin')))
         ON CONFLICT(group_id,actor_user_id,idempotency_key) DO NOTHING`)
         .bind(settlement.group_id,userId,key,requestHash,settlementId,settlement.group_id,settlement.group_id,settlement.group_id,userId,settlementId,settlement.group_id,userId,userId),
-      env.DB.prepare(`UPDATE settlements SET status='confirmed',confirmed_at=datetime('now') WHERE id=? AND group_id=? AND status='recorded'
+      env.DB.prepare(`UPDATE settlements SET status='confirmed',confirmed_at=datetime('now') WHERE id=? AND group_id=? AND status IN ('pending','recorded')
         AND EXISTS(SELECT 1 FROM group_legacy_financial_operations WHERE ${opWhere})`)
         .bind(settlementId,settlement.group_id,settlement.group_id,userId,key,requestHash),
       env.DB.prepare(`INSERT INTO activity_logs(group_id,user_id,action,entity_type,entity_id,summary)

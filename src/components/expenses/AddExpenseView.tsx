@@ -216,6 +216,46 @@ export const AddExpenseView: React.FC<AddExpenseViewProps> = ({
     ]);
   };
 
+  // Keep percentage inputs synchronized with the current item-wise allocation.
+  // This runs only while Item-wise is active, so manually edited percentages are
+  // preserved after switching to Percentage mode.
+  useEffect(() => {
+    if (splitMethod !== 'itemized' || !members.length) return;
+    try {
+      const activeKeys = Array.from(new Set(items.flatMap((item) => item.consumerKeys)));
+      if (!activeKeys.length) return;
+      const itemized = calculateGroupFinanceExpense({
+        splitMethod: 'itemized',
+        taxPaise: rupeesToPaise(taxStr || '0'),
+        tipPaise: rupeesToPaise(tipStr || '0'),
+        discountPaise: rupeesToPaise(discountStr || '0'),
+        participants: activeKeys.map((key) => ({ participant: refForKey(key) })),
+        items: items.map((item) => ({
+          key: item.id,
+          name: item.name,
+          unitPricePaise: rupeesToPaise(item.unitPriceStr || '0'),
+          quantity: Math.max(1, Math.round(Number(item.quantity || 1))),
+          payer: refForKey(paidByKey),
+          consumers: item.consumerKeys.map(refForKey),
+        })),
+      });
+      if (itemized.totalPaise <= 0) return;
+      const sharesByKey = new Map(itemized.shares.map((share) => [share.key, share.owedPaise]));
+      const nextPct: Record<string, string> = {};
+      activeKeys.forEach((key) => {
+        const sharePaise = sharesByKey.get(key) ?? 0;
+        nextPct[key] = ((sharePaise / itemized.totalPaise) * 100).toFixed(2);
+      });
+      setPctMap((previous) => {
+        const unchanged = activeKeys.every((key) => previous[key] === nextPct[key]);
+        return unchanged ? previous : { ...previous, ...nextPct };
+      });
+    } catch {
+      // Incomplete item rows are normal while a user is entering an expense.
+      // Keep the last valid percentages until the item-wise allocation is valid.
+    }
+  }, [splitMethod, members, items, taxStr, tipStr, discountStr, paidByKey]);
+
   const preview = useMemo(() => {
     try {
       const activeKeys=splitMethod==='itemized'?Array.from(new Set(items.flatMap((item)=>item.consumerKeys))):selectedParticipants;

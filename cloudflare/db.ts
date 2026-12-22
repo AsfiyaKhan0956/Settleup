@@ -1,6 +1,8 @@
 
 export interface CloudflareEnv {
   DB: D1Database;
+  /** Isolated D1 database used only by the public Live Demo workspace. */
+  DEMO_DB?: D1Database;
   /** Explicitly set to "false" to allow group creation; all other values pause it. */
   GROUP_CREATION_PAUSED?: string;
 }

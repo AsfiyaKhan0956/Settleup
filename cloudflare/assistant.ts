@@ -186,8 +186,8 @@ async function buildCloudflareUserContext(
     env.DB,
     `SELECT
        g.id AS group_id,
-       COALESCE((SELECT SUM(e.total_paise) FROM expenses e WHERE e.group_id = g.id AND e.paid_by = ? AND e.is_deleted = 0), 0) AS paid_paise,
-       COALESCE((SELECT SUM(es.owed_paise) FROM expense_splits es JOIN expenses e ON e.id = es.expense_id WHERE e.group_id = g.id AND es.user_id = ? AND e.is_deleted = 0), 0) AS owed_paise,
+       COALESCE((SELECT SUM(e.total_paise) FROM expenses e WHERE e.group_id = g.id AND e.paid_by_user_id = ? AND e.archived_at IS NULL), 0) AS paid_paise,
+       COALESCE((SELECT SUM(es.owed_paise) FROM expense_splits es JOIN expenses e ON e.id = es.expense_id WHERE e.group_id = g.id AND es.user_id = ? AND e.archived_at IS NULL), 0) AS owed_paise,
        COALESCE((SELECT SUM(s.amount_paise) FROM settlements s WHERE s.group_id = g.id AND s.payer_user_id = ? AND s.status = 'confirmed'), 0) AS settled_paid,
        COALESCE((SELECT SUM(s.amount_paise) FROM settlements s WHERE s.group_id = g.id AND s.receiver_user_id = ? AND s.status = 'confirmed'), 0) AS settled_received
      FROM groups g
