@@ -1,12 +1,12 @@
 # SettleUp — Collaborative Group Expense & Settlement Platform
 
-SettleUp is a full-stack group expense management web application featuring **item-wise bill splitting in integer paise**, **Trip Ledger for independent trips**, **read-only guest access through scoped invitation sessions**, **group debt simplification**, **two-step UPI payment QR settlement confirmation**, **SQL-driven analytics and CSV reports**, and a **server-side Gemini AI help assistant**.
+SettleUp is a full-stack group expense management web application featuring **item-wise bill splitting in integer paise**, **Quick Split for independent trips**, **read-only guest access through scoped invitation sessions**, **group debt simplification**, **two-step UPI payment QR settlement confirmation**, **SQL-driven analytics and CSV reports**, and a **server-side Gemini AI help assistant**.
 
 ## Key Features
 - **Five Splitting Modes**: Equal, Exact ₹, Percentage %, Shares, and **Item-Wise** (with proportional GST/tax, tip, and discount distribution).
 - **Zero Floating-Point Drift**: All monetary calculations run in integer paise (`100 paise = ₹1 INR`) using Hamilton Largest-Remainder allocation.
 - **Debt Simplification**: Minimizes transfers across group members (`≤ N − 1` payments) without altering historical expenses.
-- **Trip Ledger**: Create an independent trip with two default participants, add people later, allocate each bill item to its actual consumers, record different payers, and track settlements. No invitations or participant accounts are required.
+- **Quick Split**: Create an independent trip with two default participants, add people later, allocate each bill item to its actual consumers, record different payers, and track settlements. No invitations or participant accounts are required.
 - **Group Invitations**: Expiring links shared by QR and user-confirmed WhatsApp, with authenticated send-only Gmail delivery through Google Apps Script for the Cloudflare Worker.
 - **Read-only Guest View**: Valid invitation links can create a short-lived HTTP-only guest session scoped to one group. Guests can view group expenses, balances, analytics and settlement history but cannot make changes.
 - **CSV Safety**: All CSV exports use `DD-MM-YYYY` dates, UTF-8 BOM, formula-injection protection and consistent line endings.
@@ -47,5 +47,5 @@ Demo credentials and sample transactions are not created by default. To intentio
 ## Academic Documentation
 - `/docs/ACADEMIC_REPORT.md` — Abstract, SRS, ER/DFD/Sequence diagrams, Pseudocode, API reference
 - `/docs/VTU_SUBJECT_MAPPING_AND_VIVA.md` — 1st–5th semester CSE subject mapping, slide outline, and Viva Q&A
-- `/docs/schema.mysql.sql` — MySQL 8.0 academic reference DDL for core groups, guest sessions and Trip Ledger tables (the live SQLite schema remains authoritative)
+- `/docs/schema.mysql.sql` — MySQL 8.0 academic reference DDL for core groups, guest sessions and Quick Split tables (the live SQLite schema remains authoritative)
 - `/LEARNING_NOTES.md` — Beginner-friendly module-by-module code guide
